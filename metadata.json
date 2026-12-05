@@ -1,0 +1,6 @@
+{
+  "name": "آواتک | فروشگاه تخصصی لوازم دیجیتال",
+  "description": "فروشگاه آنلاین راست‌چین لوازم دیجیتال، موبایل، لپ‌تاپ، هندزفری و گجت‌های هوشمند با طراحی Liquid Glass، پرداخت نقدی زرین‌پال و اقساطی اسنپ‌پی.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

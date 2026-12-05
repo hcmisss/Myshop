@@ -1,0 +1,299 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-persian: "YekanBakh", "Yekan Bakh VF", "Yekan Bakh", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+    --surface-canvas: #e5ebf6;
+    --brand-blue: #3b82f6;
+    --brand-indigo: #5b5be8;
+    --brand-violet: #9353d3;
+    --discount-crimson: #e11d48;
+    --theme-primary: #0f2356;
+    --theme-accent: #4f46e5;
+    --theme-secondary: #7c3aed;
+    --theme-nav-bg: #0d2154;
+    --theme-discount-badge: #2563eb;
+    --theme-glass-blur: 24px;
+    --theme-card-radius: 24px;
+    --theme-shelf-radius: 26px;
+  }
+
+  html {
+    font-family: var(--font-persian);
+    font-feature-settings: "kern" on, "liga" on;
+    scroll-behavior: smooth;
+    background-color: var(--surface-canvas);
+    color: #0f172a;
+  }
+
+  body {
+    overflow-x: hidden;
+    background:
+      radial-gradient(circle at 85% 12%, color-mix(in srgb, var(--theme-accent) 12%, transparent) 0%, transparent 48%),
+      radial-gradient(circle at 12% 80%, color-mix(in srgb, var(--theme-secondary) 11%, transparent) 0%, transparent 48%),
+      var(--surface-canvas);
+    min-height: 100vh;
+    transition: background-color 300ms ease;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature Pastel Sky-to-Lavender Liquid Glass Hero Stage */
+.liquid-mesh-stage {
+  background:
+    radial-gradient(circle at 86% 18%, rgba(125, 211, 252, 0.58) 0%, rgba(125, 211, 252, 0) 52%),
+    radial-gradient(circle at 14% 24%, rgba(216, 180, 254, 0.54) 0%, rgba(216, 180, 254, 0) 55%),
+    radial-gradient(circle at 50% 90%, rgba(165, 180, 252, 0.45) 0%, rgba(244, 208, 255, 0.16) 48%, rgba(255, 255, 255, 0.55) 90%),
+    linear-gradient(135deg, #d7ecfe 0%, #e6e0fd 52%, #f5dffe 100%);
+}
+
+.liquid-mesh-soft {
+  background:
+    radial-gradient(circle at 85% 15%, rgba(147, 197, 253, 0.28) 0%, rgba(255, 255, 255, 0) 54%),
+    radial-gradient(circle at 15% 25%, rgba(216, 180, 254, 0.26) 0%, rgba(255, 255, 255, 0) 54%),
+    linear-gradient(180deg, rgba(226, 234, 248, 0.65) 0%, rgba(232, 236, 247, 0.35) 100%);
+}
+
+/* Frosted Inner Liquid Glass Frame (hero inner box, product gallery frame) */
+.liquid-glass-inner {
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.62) 0%,
+    rgba(255, 255, 255, 0.36) 100%
+  );
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 0 rgba(199, 210, 254, 0.35),
+    0 20px 48px -22px rgba(79, 70, 229, 0.24);
+}
+
+/* Liquid Glass surface containers — clearly lifted above matte cool-mist canvas */
+.liquid-glass {
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(255, 255, 255, 0.52) 100%
+  );
+  backdrop-filter: blur(var(--theme-glass-blur, 24px)) saturate(180%);
+  -webkit-backdrop-filter: blur(var(--theme-glass-blur, 24px)) saturate(180%);
+  border: 1.5px solid rgba(255, 255, 255, 0.88);
+  box-shadow:
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 0.98),
+    0 14px 36px -16px rgba(67, 56, 202, 0.16),
+    0 3px 10px -3px rgba(15, 23, 42, 0.06);
+}
+
+.liquid-glass-strong {
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.80) 0%,
+    rgba(255, 255, 255, 0.62) 100%
+  );
+  backdrop-filter: blur(calc(var(--theme-glass-blur, 24px) + 4px)) saturate(190%);
+  -webkit-backdrop-filter: blur(calc(var(--theme-glass-blur, 24px) + 4px)) saturate(190%);
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 1),
+    0 20px 46px -20px rgba(67, 56, 202, 0.19),
+    0 4px 12px -4px rgba(15, 23, 42, 0.06);
+}
+
+.liquid-glass-nav {
+  background: rgba(255, 255, 255, 0.74);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 8px 28px -14px rgba(67, 56, 202, 0.16);
+}
+
+/* Liquid Glass Product Cards — luminous translucent glass popping off matte tinted backdrop */
+.liquid-glass-card {
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(255, 255, 255, 0.56) 100%
+  );
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 0 rgba(199, 210, 254, 0.35),
+    0 14px 34px -16px rgba(67, 56, 202, 0.18),
+    0 3px 10px -3px rgba(15, 23, 42, 0.06);
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 220ms ease;
+}
+
+.liquid-glass-card:hover {
+  transform: translateY(-4px);
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(255, 255, 255, 0.68) 100%
+  );
+  box-shadow:
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 1),
+    0 22px 44px -16px rgba(79, 70, 229, 0.26),
+    0 6px 14px -4px rgba(15, 23, 42, 0.07);
+}
+
+/* Dynamic Brand Gradient Primary Button */
+.btn-gradient-primary {
+  background: linear-gradient(
+    90deg,
+    var(--theme-accent, #4f46e5) 0%,
+    var(--theme-secondary, #7c3aed) 100%
+  );
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.35),
+    0 10px 26px -10px color-mix(in srgb, var(--theme-accent, #4f46e5) 65%, transparent);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.btn-gradient-primary:hover {
+  filter: brightness(1.06);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.45),
+    0 14px 32px -10px rgba(109, 92, 232, 0.78);
+}
+
+.btn-gradient-primary:active {
+  transform: scale(0.985);
+}
+
+/* Calm, matte slow-drifting ambient background motion (compositor-only transforms) */
+@keyframes floatOrbSlow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(26px, -20px, 0) scale(1.04);
+  }
+  66% {
+    transform: translate3d(-18px, 22px, 0) scale(0.97);
+  }
+}
+
+@keyframes floatOrbDrift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-28px, -22px, 0) scale(1.05);
+  }
+}
+
+.animate-orb-slow {
+  animation: floatOrbSlow 24s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-orb-drift {
+  animation: floatOrbDrift 30s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Rendering optimization for below-the-fold sections without altering layout */
+.perf-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 480px;
+}
+
+/* Smooth GPU-composited hover sheen for photographic banners (Kaveh & Madarimesh style) */
+.banner-smooth {
+  position: relative;
+  overflow: hidden;
+  transition: transform 650ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 450ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.banner-smooth::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    115deg,
+    rgba(255, 255, 255, 0) 32%,
+    rgba(255, 255, 255, 0.24) 50%,
+    rgba(255, 255, 255, 0) 68%
+  );
+  transform: translate3d(120%, 0, 0);
+  transition: transform 850ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.banner-smooth:hover {
+  box-shadow: 0 26px 56px -20px rgba(15, 23, 66, 0.38);
+}
+
+.banner-smooth:hover::after {
+  transform: translate3d(-120%, 0, 0);
+}
+
+/* Single Unified Showcase Shelf Frame (no double background layer) */
+.kaveh-shelf-frame {
+  position: relative;
+}
+
+/* Madarimesh Pastel Pedestal Stage for Product Photos */
+.madarimesh-pedestal {
+  background:
+    radial-gradient(circle at 50% 44%, rgba(255, 255, 255, 0.98) 0%, rgba(238, 242, 255, 0.78) 62%, rgba(224, 242, 254, 0.72) 100%);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.95);
+}
+
+/* Kaveh Decorative Dot-Matrix Accent */
+.kaveh-dot-grid {
+  background-image: radial-gradient(rgba(79, 70, 229, 0.42) 1.5px, transparent 1.5px);
+  background-size: 7px 7px;
+}
+
+/* Clean Scrollbar Hiding for Horizontal Shelves */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Horizontal Product Shelf Track — products stay vertically locked inside the shelf while allowing vertical page scrolling when dragging up/down */
+.horizontal-shelf-track {
+  overflow-x: auto;
+  overflow-y: hidden;
+  touch-action: pan-x pan-y;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-orb-slow,
+  .animate-orb-drift {
+    animation: none;
+  }
+  .liquid-glass-card:hover,
+  .banner-smooth:hover {
+    transform: none;
+  }
+  .banner-smooth::after {
+    display: none;
+  }
+}
