@@ -447,6 +447,20 @@ export interface SmsLogEntry {
   createdAt: string;
 }
 
+export interface DatabaseStatusInfo {
+  configured: boolean;
+  connected: boolean;
+  engine: 'postgresql-17' | 'local-json';
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  serverVersion?: string;
+  lastSyncedAt?: string;
+  tablesCount: number;
+  error?: string;
+}
+
 export interface SalesAnalytics {
   totalRevenue: number;
   totalOrders: number;
@@ -463,3 +477,4 @@ export interface SalesAnalytics {
     orders: number;
   }[];
 }
+

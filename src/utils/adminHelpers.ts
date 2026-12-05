@@ -285,3 +285,80 @@ export function buildOrdersCsv(orders: Order[]): string {
   // Prepend UTF-8 BOM for proper Persian rendering in Excel
   return `\uFEFF${lines.join('\n')}`;
 }
+
+export interface ParsedPostgresConnectionSummary {
+  configured: boolean;
+  connectionString?: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password?: string;
+  sslMode: 'disable' | 'require';
+}
+
+export function parsePostgresConnectionSummary(
+  env: Record<string, string | undefined>
+): ParsedPostgresConnectionSummary {
+  const rawUrl = env.DATABASE_URL?.trim();
+  const sslMode: 'disable' | 'require' =
+    env.PGSSLMODE?.trim().toLowerCase() === 'require' ||
+    env.DB_SSLMODE?.trim().toLowerCase() === 'require'
+      ? 'require'
+      : 'disable';
+
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      const dbName = parsed.pathname.replace(/^\/+/, '') || 'paasta';
+      const urlSsl = parsed.searchParams.get('sslmode')?.toLowerCase();
+      return {
+        configured: true,
+        connectionString: rawUrl,
+        host: parsed.hostname || env.PGHOST?.trim() || env.DB_HOST?.trim() || 'database-62849d78-edc',
+        port: Number(parsed.port) || Number(env.PGPORT) || Number(env.DB_PORT) || 5432,
+        database: decodeURIComponent(dbName),
+        username: decodeURIComponent(
+          parsed.username || env.PGUSER?.trim() || env.DB_USER?.trim() || env.DB_USERNAME?.trim() || 'paasta'
+        ),
+        password: parsed.password
+          ? decodeURIComponent(parsed.password)
+          : env.PGPASSWORD?.trim() || env.DB_PASSWORD?.trim() || undefined,
+        sslMode: urlSsl === 'require' ? 'require' : sslMode,
+      };
+    } catch {
+      // Fall through to individual PG* / DB_* variables if URL is malformed
+    }
+  }
+
+  const host = env.PGHOST?.trim() || env.DB_HOST?.trim() || '';
+  const database =
+    env.PGDATABASE?.trim() || env.DB_DATABASE?.trim() || env.DB_NAME?.trim() || 'paasta';
+  const username =
+    env.PGUSER?.trim() || env.DB_USER?.trim() || env.DB_USERNAME?.trim() || 'paasta';
+  const password = env.PGPASSWORD?.trim() || env.DB_PASSWORD?.trim() || undefined;
+  const port = Number(env.PGPORT?.trim() || env.DB_PORT?.trim()) || 5432;
+
+  if (host) {
+    return {
+      configured: true,
+      host,
+      port,
+      database,
+      username,
+      password,
+      sslMode,
+    };
+  }
+
+  return {
+    configured: false,
+    host: 'database-62849d78-edc',
+    port: 5432,
+    database: 'paasta',
+    username: 'paasta',
+    sslMode: 'disable',
+  };
+}
+
+

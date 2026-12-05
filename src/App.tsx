@@ -58,6 +58,10 @@ function RouteFallback() {
 }
 
 function parseRouteFromUrl(): AppRoute {
+  const pathname = window.location.pathname.replace(/\/+$/, '');
+  if (pathname === '/admin') {
+    return { view: 'admin' };
+  }
   const params = new URLSearchParams(window.location.search);
   const view = params.get('view');
   const id = params.get('id');

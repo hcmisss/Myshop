@@ -3,7 +3,6 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import type {
   CategoryIconKey,
   CategoryItem,
@@ -32,14 +31,19 @@ import { normalizeAppearance, sanitizeHexColor } from './src/utils/appearance';
 import { slugifyCategoryId } from './src/utils/adminHelpers';
 import {
   createOtpForPhone,
+  ensureDbReady,
+  getDatabaseStatus,
   getDb,
   getEnvIntegrationFlags,
+  getServerAdminSecretFromEnv,
   hashSecret,
   isSafeMediaUrl,
-  persistDb,
+  persistDbNow,
   recordSmsDispatch,
   sanitizeUser,
   signSessionToken,
+  startBackgroundDbInit,
+  testPostgresConnection,
   verifyOtpForPhone,
   verifySecret,
   verifySessionToken,
@@ -90,7 +94,7 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
 }
 
 function isEnvAdminConfigured(): boolean {
-  return Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  return Boolean(getServerAdminSecretFromEnv());
 }
 
 function safeCompareStrings(a: string, b: string): boolean {
@@ -100,11 +104,79 @@ function safeCompareStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+interface LoginAttemptTracker {
+  failures: number;
+  lockedUntil: number;
+}
+
+const adminLoginRateLimit = new Map<string, LoginAttemptTracker>();
+
+function getClientIpKey(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown-ip';
+}
+
+function checkAdminRateLimit(req: Request): { allowed: boolean; retryAfterSeconds?: number } {
+  const key = getClientIpKey(req);
+  const rec = adminLoginRateLimit.get(key);
+  if (!rec) return { allowed: true };
+  if (rec.lockedUntil > Date.now()) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.ceil((rec.lockedUntil - Date.now()) / 1000),
+    };
+  }
+  if (rec.lockedUntil !== 0 && rec.lockedUntil <= Date.now()) {
+    adminLoginRateLimit.delete(key);
+  }
+  return { allowed: true };
+}
+
+function recordAdminLoginFailure(req: Request): void {
+  const key = getClientIpKey(req);
+  const rec = adminLoginRateLimit.get(key) ?? { failures: 0, lockedUntil: 0 };
+  rec.failures += 1;
+  if (rec.failures >= 5) {
+    rec.lockedUntil = Date.now() + 10 * 60 * 1000; // 10 minutes lockout
+  }
+  adminLoginRateLimit.set(key, rec);
+}
+
+function clearAdminLoginFailures(req: Request): void {
+  adminLoginRateLimit.delete(getClientIpKey(req));
+}
+
 async function startServer() {
+  // Initialize local cache immediately and connect PostgreSQL 17 concurrently
+  getDb();
+  void startBackgroundDbInit();
+
   const app = express();
   app.use(express.json({ limit: '8mb' }));
 
   const router = express.Router();
+
+  // Ensure PostgreSQL 17 is initialized / auto-reconnected before handling API requests
+  router.use(async (_req: Request, _res: Response, next: NextFunction) => {
+    await ensureDbReady();
+    next();
+  });
+
+  // ---- Health & PostgreSQL 17 Readiness Check (Paasta Cloud) ----
+  router.get('/health', (_req: Request, res: Response) => {
+    const status = getDatabaseStatus();
+    res.json({
+      ok: true,
+      engine: status.engine,
+      postgresConnected: status.connected,
+      postgresConfigured: status.configured,
+      host: status.host,
+      database: status.database,
+    });
+  });
 
   // ---- Public Storefront Bootstrap ----
   router.get('/bootstrap', attachOptionalSession, (req: AuthedRequest, res: Response) => {
@@ -204,7 +276,7 @@ async function startServer() {
     });
   });
 
-  router.post('/auth/verify-otp', (req: Request, res: Response) => {
+  router.post('/auth/verify-otp', async (req: Request, res: Response) => {
     const phone = normalizeDigitsToEnglish(String(req.body?.phone ?? '')).replace(/[\s-]/g, '');
     const code = normalizeDigitsToEnglish(String(req.body?.code ?? '')).trim();
     const fullNameInput = String(req.body?.fullName ?? '').trim();
@@ -236,20 +308,20 @@ async function startServer() {
         createdAt: new Date().toISOString(),
       };
       db.users.unshift(user);
-      persistDb();
+      await persistDbNow();
     } else if (!user.active) {
       res.status(403).json({ error: 'حساب کاربری شما توسط مدیریت غیرفعال شده است.' });
       return;
     } else if (fullNameInput && user.fullName.startsWith('کاربر ')) {
       user.fullName = fullNameInput;
-      persistDb();
+      await persistDbNow();
     }
 
     const token = signSessionToken({ sub: user.id, role: 'customer', phone: user.phone }, 48);
     res.json({ token, user: sanitizeUser(user) });
   });
 
-  router.post('/auth/register-password', (req: Request, res: Response) => {
+  router.post('/auth/register-password', async (req: Request, res: Response) => {
     const fullName = String(req.body?.fullName ?? '').trim();
     const phone = normalizeDigitsToEnglish(String(req.body?.phone ?? '')).replace(/[\s-]/g, '');
     const password = String(req.body?.password ?? '');
@@ -288,7 +360,7 @@ async function startServer() {
     };
 
     db.users.unshift(newUser);
-    persistDb();
+    await persistDbNow();
 
     const token = signSessionToken({ sub: newUser.id, role: 'customer', phone: newUser.phone }, 48);
     res.status(201).json({ token, user: sanitizeUser(newUser) });
@@ -327,7 +399,7 @@ async function startServer() {
     res.json({ user: sanitizeUser(user) });
   });
 
-  router.patch('/auth/profile', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.patch('/auth/profile', requireAuth, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const user = db.users.find((u) => u.id === req.session?.sub);
     if (!user) {
@@ -354,13 +426,13 @@ async function startServer() {
     user.city = city;
     user.address = address;
     user.postalCode = postalCode;
-    persistDb();
+    await persistDbNow();
 
     res.json({ user: sanitizeUser(user) });
   });
 
   // ---- Registered-User Reviews ----
-  router.post('/products/:id/reviews', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.post('/products/:id/reviews', requireAuth, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const product = db.products.find((p) => p.id === req.params.id);
     if (!product) {
@@ -395,7 +467,7 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     db.reviews.unshift(review);
-    persistDb();
+    await persistDbNow();
 
     res.status(201).json({ review });
   });
@@ -430,154 +502,168 @@ async function startServer() {
   });
 
   // ---- Checkout & Payment Gateway Initiation + Verification ----
-  router.post('/payments/initiate', attachOptionalSession, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
-    const paymentMethod: PaymentMethod =
-      req.body?.paymentMethod === 'snapppay' ? 'snapppay' : 'cash';
-    const couponCode = String(req.body?.couponCode ?? '').trim().toUpperCase();
-    const addr = (req.body?.shippingAddress ?? {}) as Partial<ShippingAddress>;
+  router.post(
+    '/payments/initiate',
+    attachOptionalSession,
+    async (req: AuthedRequest, res: Response) => {
+      const db = getDb();
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      const paymentMethod: PaymentMethod =
+        req.body?.paymentMethod === 'snapppay' ? 'snapppay' : 'cash';
+      const couponCode = String(req.body?.couponCode ?? '').trim().toUpperCase();
+      const addr = (req.body?.shippingAddress ?? {}) as Partial<ShippingAddress>;
 
-    const fullName = String(addr.fullName ?? '').trim();
-    const phone = normalizeDigitsToEnglish(String(addr.phone ?? '')).replace(/[\s-]/g, '');
-    const city = String(addr.city ?? '').trim();
-    const address = String(addr.address ?? '').trim();
-    const postalCode = normalizeDigitsToEnglish(String(addr.postalCode ?? '')).replace(/[\s-]/g, '');
+      const fullName = String(addr.fullName ?? '').trim();
+      const phone = normalizeDigitsToEnglish(String(addr.phone ?? '')).replace(/[\s-]/g, '');
+      const city = String(addr.city ?? '').trim();
+      const address = String(addr.address ?? '').trim();
+      const postalCode = normalizeDigitsToEnglish(String(addr.postalCode ?? '')).replace(
+        /[\s-]/g,
+        ''
+      );
 
-    if (rawItems.length === 0) {
-      res.status(400).json({ error: 'سبد خرید شما خالی است.' });
-      return;
-    }
-    if (fullName.length < 2 || !validateIranianPhone(phone) || city.length < 2 || address.length < 8) {
-      res.status(400).json({ error: 'لطفاً تمام مشخصات گیرنده، موبایل و آدرس دقیق را وارد کنید.' });
-      return;
-    }
-    if (!validatePostalCode(postalCode)) {
-      res.status(400).json({ error: 'کد پستی باید دقیقاً ۱۰ رقم باشد.' });
-      return;
-    }
-
-    // Authoritative server-side price calculation
-    const orderItems: OrderItem[] = [];
-    const cartForCalc = [];
-
-    for (const item of rawItems) {
-      const product = db.products.find((p) => p.id === item.productId);
-      const qty = Math.max(1, Math.min(20, Math.round(Number(item.quantity) || 1)));
-      if (!product) {
-        res.status(400).json({ error: 'یکی از محصولات سبد خرید دیگر موجود نیست.' });
+      if (rawItems.length === 0) {
+        res.status(400).json({ error: 'سبد خرید شما خالی است.' });
         return;
       }
-      if (product.stock < qty) {
-        res.status(400).json({ error: `موجودی محصول «${product.title}» کافی نیست.` });
+      if (
+        fullName.length < 2 ||
+        !validateIranianPhone(phone) ||
+        city.length < 2 ||
+        address.length < 8
+      ) {
+        res
+          .status(400)
+          .json({ error: 'لطفاً تمام مشخصات گیرنده، موبایل و آدرس دقیق را وارد کنید.' });
+        return;
+      }
+      if (!validatePostalCode(postalCode)) {
+        res.status(400).json({ error: 'کد پستی باید دقیقاً ۱۰ رقم باشد.' });
         return;
       }
 
-      const selectedColor = item.selectedColorId
-        ? product.colors.find((c) => c.id === item.selectedColorId)
-        : undefined;
-      const selectedVariant = item.selectedSpecialVariantId
-        ? product.specialVariants.find((v) => v.id === item.selectedSpecialVariantId)
-        : undefined;
+      // Authoritative server-side price calculation
+      const orderItems: OrderItem[] = [];
+      const cartForCalc = [];
 
-      const delta = selectedVariant?.priceDelta ?? 0;
-      const pricing = getEffectiveItemPrice(
-        product,
+      for (const item of rawItems) {
+        const product = db.products.find((p) => p.id === item.productId);
+        const qty = Math.max(1, Math.min(20, Math.round(Number(item.quantity) || 1)));
+        if (!product) {
+          res.status(400).json({ error: 'یکی از محصولات سبد خرید دیگر موجود نیست.' });
+          return;
+        }
+        if (product.stock < qty) {
+          res.status(400).json({ error: `موجودی محصول «${product.title}» کافی نیست.` });
+          return;
+        }
+
+        const selectedColor = item.selectedColorId
+          ? product.colors.find((c) => c.id === item.selectedColorId)
+          : undefined;
+        const selectedVariant = item.selectedSpecialVariantId
+          ? product.specialVariants.find((v) => v.id === item.selectedSpecialVariantId)
+          : undefined;
+
+        const delta = selectedVariant?.priceDelta ?? 0;
+        const pricing = getEffectiveItemPrice(
+          product,
+          paymentMethod,
+          delta,
+          db.integrations.snapppay.installmentCount
+        );
+
+        orderItems.push({
+          productId: product.id,
+          productTitle: product.title,
+          productImage: product.images[0] ?? '',
+          quantity: qty,
+          selectedColorName: selectedColor?.name,
+          selectedVariantLabel: selectedVariant?.label,
+          paymentMethod,
+          originalUnitPrice: pricing.originalUnitPrice,
+          appliedUnitPrice: pricing.appliedUnitPrice,
+          lineTotal: pricing.appliedUnitPrice * qty,
+        });
+
+        cartForCalc.push({
+          key: `${product.id}`,
+          productId: product.id,
+          quantity: qty,
+          selectedColor,
+          selectedSpecialVariant: selectedVariant,
+          paymentMethod,
+        });
+      }
+
+      const coupon =
+        paymentMethod === 'cash' && couponCode
+          ? db.coupons.find((c) => c.code.toUpperCase() === couponCode)
+          : undefined;
+
+      const totals = calculateCartTotals(
+        cartForCalc,
+        db.products,
         paymentMethod,
-        delta,
+        coupon,
         db.integrations.snapppay.installmentCount
       );
 
-      orderItems.push({
-        productId: product.id,
-        productTitle: product.title,
-        productImage: product.images[0] ?? '',
-        quantity: qty,
-        selectedColorName: selectedColor?.name,
-        selectedVariantLabel: selectedVariant?.label,
+      const orderNumber = `AVA-${140505 + db.orders.length}`;
+      const order: Order = {
+        id: `ord-${Date.now()}-${crypto.randomInt(100, 999)}`,
+        orderNumber,
+        userId: req.session?.role === 'customer' ? req.session.sub : null,
+        customerName: fullName,
+        customerPhone: phone,
+        shippingAddress: { fullName, phone, city, address, postalCode },
+        items: orderItems,
         paymentMethod,
-        originalUnitPrice: pricing.originalUnitPrice,
-        appliedUnitPrice: pricing.appliedUnitPrice,
-        lineTotal: pricing.appliedUnitPrice * qty,
-      });
+        paymentGateway: paymentMethod === 'snapppay' ? 'snapppay' : 'zarinpal',
+        paymentStatus: 'pending',
+        shippingStatus: 'registered',
+        trackingCode: 'در انتظار پرداخت',
+        refId: '',
+        subtotalOriginal: totals.subtotalOriginal,
+        productDiscountTotal: totals.productDiscountTotal,
+        couponCode: totals.couponDiscount > 0 ? coupon?.code : undefined,
+        couponDiscount: totals.couponDiscount,
+        finalPayable: totals.finalPayable,
+        ...(paymentMethod === 'snapppay'
+          ? {
+              installmentCount: db.integrations.snapppay.installmentCount,
+              monthlyInstallment: totals.monthlyInstallment,
+            }
+          : {}),
+        smsSent: false,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
 
-      cartForCalc.push({
-        key: `${product.id}`,
-        productId: product.id,
-        quantity: qty,
-        selectedColor,
-        selectedSpecialVariant: selectedVariant,
-        paymentMethod,
+      db.orders.unshift(order);
+      await persistDbNow();
+
+      const authority = `${paymentMethod === 'snapppay' ? 'SP' : 'ZP'}-${crypto
+        .randomBytes(6)
+        .toString('hex')
+        .toUpperCase()}`;
+
+      res.status(201).json({
+        order,
+        gateway: {
+          provider: order.paymentGateway,
+          authority,
+          amount: order.finalPayable,
+          mode:
+            order.paymentGateway === 'snapppay'
+              ? db.integrations.snapppay.mode
+              : db.integrations.zarinpal.mode,
+        },
       });
     }
+  );
 
-    const coupon =
-      paymentMethod === 'cash' && couponCode
-        ? db.coupons.find((c) => c.code.toUpperCase() === couponCode)
-        : undefined;
-
-    const totals = calculateCartTotals(
-      cartForCalc,
-      db.products,
-      paymentMethod,
-      coupon,
-      db.integrations.snapppay.installmentCount
-    );
-
-    const orderNumber = `AVA-${140505 + db.orders.length}`;
-    const order: Order = {
-      id: `ord-${Date.now()}-${crypto.randomInt(100, 999)}`,
-      orderNumber,
-      userId: req.session?.role === 'customer' ? req.session.sub : null,
-      customerName: fullName,
-      customerPhone: phone,
-      shippingAddress: { fullName, phone, city, address, postalCode },
-      items: orderItems,
-      paymentMethod,
-      paymentGateway: paymentMethod === 'snapppay' ? 'snapppay' : 'zarinpal',
-      paymentStatus: 'pending',
-      shippingStatus: 'registered',
-      trackingCode: 'در انتظار پرداخت',
-      refId: '',
-      subtotalOriginal: totals.subtotalOriginal,
-      productDiscountTotal: totals.productDiscountTotal,
-      couponCode: totals.couponDiscount > 0 ? coupon?.code : undefined,
-      couponDiscount: totals.couponDiscount,
-      finalPayable: totals.finalPayable,
-      ...(paymentMethod === 'snapppay'
-        ? {
-            installmentCount: db.integrations.snapppay.installmentCount,
-            monthlyInstallment: totals.monthlyInstallment,
-          }
-        : {}),
-      smsSent: false,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    db.orders.unshift(order);
-    persistDb();
-
-    const authority = `${paymentMethod === 'snapppay' ? 'SP' : 'ZP'}-${crypto
-      .randomBytes(6)
-      .toString('hex')
-      .toUpperCase()}`;
-
-    res.status(201).json({
-      order,
-      gateway: {
-        provider: order.paymentGateway,
-        authority,
-        amount: order.finalPayable,
-        mode:
-          order.paymentGateway === 'snapppay'
-            ? db.integrations.snapppay.mode
-            : db.integrations.zarinpal.mode,
-      },
-    });
-  });
-
-  router.post('/payments/verify', (req: Request, res: Response) => {
+  router.post('/payments/verify', async (req: Request, res: Response) => {
     const db = getDb();
     const orderId = String(req.body?.orderId ?? '');
     const outcome = req.body?.outcome === 'success' ? 'success' : 'failed';
@@ -600,7 +686,7 @@ async function startServer() {
       order.trackingCode = 'پرداخت ناموفق';
       order.smsSent = false;
       order.updatedAt = new Date().toISOString();
-      persistDb();
+      await persistDbNow();
       res.json({
         order,
         verified: false,
@@ -646,7 +732,7 @@ async function startServer() {
       });
     }
 
-    persistDb();
+    await persistDbNow();
     res.json({
       order,
       verified: true,
@@ -668,7 +754,7 @@ async function startServer() {
     res.json({ orders });
   });
 
-  // ---- Admin Auth (Env Passcode or First-Run One-Time Claim) ----
+  // ---- Admin Auth (Protected with Brute-Force Lockout + Paasta Cloud Secret / DB Hash) ----
   router.get('/admin/auth-status', attachOptionalSession, (req: AuthedRequest, res: Response) => {
     const db = getDb();
     res.json({
@@ -678,9 +764,18 @@ async function startServer() {
     });
   });
 
-  router.post('/admin/claim', (req: Request, res: Response) => {
+  router.post('/admin/claim', async (req: Request, res: Response) => {
+    const rate = checkAdminRateLimit(req);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `تعداد تلاش‌ها بیش از حد مجاز است. لطفاً ${rate.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+      });
+      return;
+    }
+
     const db = getDb();
     if (isEnvAdminConfigured() || db.adminPasswordHash) {
+      recordAdminLoginFailure(req);
       res.status(409).json({ error: 'رمز مدیریت قبلاً تنظیم شده است. لطفاً وارد شوید.' });
       return;
     }
@@ -690,12 +785,21 @@ async function startServer() {
       return;
     }
     db.adminPasswordHash = hashSecret(password);
-    persistDb();
+    await persistDbNow();
+    clearAdminLoginFailures(req);
     const token = signSessionToken({ sub: 'admin-root', role: 'admin' }, 24);
     res.status(201).json({ token, claimed: true });
   });
 
   router.post('/admin/login', (req: Request, res: Response) => {
+    const rate = checkAdminRateLimit(req);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `به دلیل تلاش‌های ناموفق متوالی، ورود موقتاً مسدود شده است (${rate.retryAfterSeconds} ثانیه).`,
+      });
+      return;
+    }
+
     const db = getDb();
     const password = String(req.body?.password ?? '');
     if (!password) {
@@ -703,24 +807,49 @@ async function startServer() {
       return;
     }
 
+    const envSecret = getServerAdminSecretFromEnv();
     let valid = false;
-    if (isEnvAdminConfigured()) {
-      valid = safeCompareStrings(password, process.env.ADMIN_PASSCODE!.trim());
-    } else if (db.adminPasswordHash) {
-      valid = verifySecret(password, db.adminPasswordHash);
-    } else {
+
+    if (db.adminPasswordHash && verifySecret(password, db.adminPasswordHash)) {
+      valid = true;
+    } else if (envSecret && safeCompareStrings(password.trim(), envSecret)) {
+      valid = true;
+    } else if (!db.adminPasswordHash && !envSecret) {
       res.status(400).json({ error: 'هنوز رمز مدیریت تعریف نشده است. ابتدا رمز اول را ثبت کنید.' });
       return;
     }
 
     if (!valid) {
+      recordAdminLoginFailure(req);
       res.status(401).json({ error: 'رمز مدیریت نادرست است.' });
       return;
     }
 
+    clearAdminLoginFailures(req);
     const token = signSessionToken({ sub: 'admin-root', role: 'admin' }, 24);
     res.json({ token });
   });
+
+  router.post(
+    '/admin/change-password',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      const newPassword = String(req.body?.newPassword ?? '').trim();
+      if (newPassword.length < 8) {
+        res
+          .status(400)
+          .json({ error: 'رمز عبور جدید مدیریت برای امنیت کامل باید حداقل ۸ کاراکتر باشد.' });
+        return;
+      }
+      const db = getDb();
+      db.adminPasswordHash = hashSecret(newPassword);
+      await persistDbNow();
+      res.json({
+        ok: true,
+        message: 'رمز عبور جدید مدیریت با موفقیت رمزنگاری و در دیتابیس PostgreSQL ذخیره شد.',
+      });
+    }
+  );
 
   // ---- Admin Dashboard & CRUD (Protected) ----
   router.get('/admin/dashboard', requireAdmin, (_req: AuthedRequest, res: Response) => {
@@ -741,12 +870,13 @@ async function startServer() {
         torob: { ...db.integrations.torob, envConfigured: envFlags.torob },
         sms: { ...db.integrations.sms, envConfigured: envFlags.sms },
       },
+      dbStatus: getDatabaseStatus(),
       smsLogs: db.smsLogs,
       analytics: computeSalesAnalytics(db.orders),
     });
   });
 
-  router.post('/admin/products', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.post('/admin/products', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const body = req.body as Partial<Product>;
     const title = String(body.title ?? '').trim();
@@ -802,11 +932,11 @@ async function startServer() {
     };
 
     db.products.unshift(newProduct);
-    persistDb();
+    await persistDbNow();
     res.status(201).json({ product: newProduct, products: db.products });
   });
 
-  router.put('/admin/products/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.put('/admin/products/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const idx = db.products.findIndex((p) => p.id === req.params.id);
     if (idx === -1) {
@@ -864,11 +994,11 @@ async function startServer() {
       extraImages,
     };
 
-    persistDb();
+    await persistDbNow();
     res.json({ product: db.products[idx], products: db.products });
   });
 
-  router.delete('/admin/products/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.delete('/admin/products/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const before = db.products.length;
     db.products = db.products.filter((p) => p.id !== req.params.id);
@@ -876,7 +1006,7 @@ async function startServer() {
       res.status(404).json({ error: 'محصول یافت نشد.' });
       return;
     }
-    persistDb();
+    await persistDbNow();
     res.json({ ok: true, products: db.products });
   });
 
@@ -897,7 +1027,7 @@ async function startServer() {
     'sparkles',
   ]);
 
-  router.post('/admin/categories', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.post('/admin/categories', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const name = String(req.body?.name ?? '').trim();
     if (name.length < 2) {
@@ -931,35 +1061,39 @@ async function startServer() {
     };
 
     db.categories.push(category);
-    persistDb();
+    await persistDbNow();
     res.status(201).json({
       category,
       categories: [...db.categories].sort((a, b) => a.order - b.order),
     });
   });
 
-  router.put('/admin/categories/reorder', requireAdmin, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const orderedIds = Array.isArray(req.body?.orderedIds)
-      ? req.body.orderedIds.map((x: unknown) => String(x))
-      : [];
-    const orderMap = new Map<string, number>();
-    orderedIds.forEach((id: string, idx: number) => orderMap.set(id, idx));
+  router.put(
+    '/admin/categories/reorder',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      const db = getDb();
+      const orderedIds = Array.isArray(req.body?.orderedIds)
+        ? req.body.orderedIds.map((x: unknown) => String(x))
+        : [];
+      const orderMap = new Map<string, number>();
+      orderedIds.forEach((id: string, idx: number) => orderMap.set(id, idx));
 
-    db.categories.forEach((c) => {
-      if (orderMap.has(c.id)) {
-        c.order = orderMap.get(c.id)!;
-      }
-    });
-    db.categories.sort((a, b) => a.order - b.order);
-    db.categories.forEach((c, i) => {
-      c.order = i;
-    });
-    persistDb();
-    res.json({ categories: db.categories });
-  });
+      db.categories.forEach((c) => {
+        if (orderMap.has(c.id)) {
+          c.order = orderMap.get(c.id)!;
+        }
+      });
+      db.categories.sort((a, b) => a.order - b.order);
+      db.categories.forEach((c, i) => {
+        c.order = i;
+      });
+      await persistDbNow();
+      res.json({ categories: db.categories });
+    }
+  );
 
-  router.put('/admin/categories/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.put('/admin/categories/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const cat = db.categories.find((c) => c.id === req.params.id);
     if (!cat) {
@@ -988,33 +1122,37 @@ async function startServer() {
     if (typeof req.body?.showOnHome === 'boolean') cat.showOnHome = req.body.showOnHome;
     if (typeof req.body?.active === 'boolean') cat.active = req.body.active;
 
-    persistDb();
+    await persistDbNow();
     res.json({
       category: cat,
       categories: [...db.categories].sort((a, b) => a.order - b.order),
     });
   });
 
-  router.delete('/admin/categories/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const before = db.categories.length;
-    if (before <= 1) {
-      res.status(400).json({ error: 'حداقل یک دسته‌بندی فعال باید در فروشگاه باقی بماند.' });
-      return;
+  router.delete(
+    '/admin/categories/:id',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      const db = getDb();
+      const before = db.categories.length;
+      if (before <= 1) {
+        res.status(400).json({ error: 'حداقل یک دسته‌بندی فعال باید در فروشگاه باقی بماند.' });
+        return;
+      }
+      db.categories = db.categories.filter((c) => c.id !== req.params.id);
+      if (db.categories.length === before) {
+        res.status(404).json({ error: 'دسته‌بندی یافت نشد.' });
+        return;
+      }
+      db.categories.forEach((c, idx) => {
+        c.order = idx;
+      });
+      await persistDbNow();
+      res.json({ ok: true, categories: db.categories });
     }
-    db.categories = db.categories.filter((c) => c.id !== req.params.id);
-    if (db.categories.length === before) {
-      res.status(404).json({ error: 'دسته‌بندی یافت نشد.' });
-      return;
-    }
-    db.categories.forEach((c, idx) => {
-      c.order = idx;
-    });
-    persistDb();
-    res.json({ ok: true, categories: db.categories });
-  });
+  );
 
-  router.patch('/admin/orders/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/orders/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const order = db.orders.find((o) => o.id === req.params.id);
     if (!order) {
@@ -1067,7 +1205,7 @@ async function startServer() {
     }
 
     order.updatedAt = new Date().toISOString();
-    persistDb();
+    await persistDbNow();
 
     res.json({
       order,
@@ -1078,7 +1216,7 @@ async function startServer() {
   });
 
   // ---- Review Moderation ----
-  router.patch('/admin/reviews/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/reviews/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const review = db.reviews.find((r) => r.id === req.params.id);
     if (!review) {
@@ -1091,19 +1229,19 @@ async function startServer() {
     if (typeof req.body?.adminReply === 'string') {
       review.adminReply = req.body.adminReply.trim() || undefined;
     }
-    persistDb();
+    await persistDbNow();
     res.json({ review, reviews: db.reviews });
   });
 
-  router.delete('/admin/reviews/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.delete('/admin/reviews/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     db.reviews = db.reviews.filter((r) => r.id !== req.params.id);
-    persistDb();
+    await persistDbNow();
     res.json({ ok: true, reviews: db.reviews });
   });
 
   // ---- Store Operational Settings ----
-  router.put('/admin/store-settings', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.put('/admin/store-settings', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const body = (req.body ?? {}) as Partial<StoreSettings>;
     db.storeSettings = {
@@ -1153,11 +1291,11 @@ async function startServer() {
           ? body.autoApproveReviews
           : db.storeSettings.autoApproveReviews,
     };
-    persistDb();
+    await persistDbNow();
     res.json({ storeSettings: db.storeSettings });
   });
 
-  router.patch('/admin/users/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/users/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const user = db.users.find((u) => u.id === req.params.id);
     if (!user) {
@@ -1171,11 +1309,11 @@ async function startServer() {
     if (typeof req.body?.address === 'string') user.address = req.body.address.trim();
     if (typeof req.body?.email === 'string') user.email = req.body.email.trim();
     if (typeof req.body?.active === 'boolean') user.active = req.body.active;
-    persistDb();
+    await persistDbNow();
     res.json({ user: sanitizeUser(user), users: db.users.map(sanitizeUser) });
   });
 
-  router.post('/admin/coupons', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.post('/admin/coupons', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const code = String(req.body?.code ?? '').trim().toUpperCase();
     if (code.length < 3) {
@@ -1197,11 +1335,11 @@ async function startServer() {
       description: String(req.body?.description ?? '').trim(),
     };
     db.coupons.unshift(coupon);
-    persistDb();
+    await persistDbNow();
     res.status(201).json({ coupon, coupons: db.coupons });
   });
 
-  router.patch('/admin/coupons/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/coupons/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const cp = db.coupons.find((c) => c.id === req.params.id);
     if (!cp) {
@@ -1211,18 +1349,18 @@ async function startServer() {
     if (typeof req.body?.active === 'boolean') cp.active = req.body.active;
     if (typeof req.body?.value === 'number') cp.value = Math.max(1, Math.round(req.body.value));
     if (typeof req.body?.description === 'string') cp.description = req.body.description.trim();
-    persistDb();
+    await persistDbNow();
     res.json({ coupon: cp, coupons: db.coupons });
   });
 
-  router.delete('/admin/coupons/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.delete('/admin/coupons/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     db.coupons = db.coupons.filter((c) => c.id !== req.params.id);
-    persistDb();
+    await persistDbNow();
     res.json({ ok: true, coupons: db.coupons });
   });
 
-  router.put('/admin/site-config', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.put('/admin/site-config', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const incoming = req.body;
     if (!incoming || typeof incoming !== 'object') {
@@ -1267,11 +1405,11 @@ async function startServer() {
       },
       appearance: nextAppearance,
     };
-    persistDb();
+    await persistDbNow();
     res.json({ siteConfig: db.siteConfig });
   });
 
-  router.put('/admin/integrations', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.put('/admin/integrations', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const incoming = req.body;
     db.integrations = {
@@ -1280,7 +1418,7 @@ async function startServer() {
       torob: { ...db.integrations.torob, ...(incoming.torob ?? {}) },
       sms: { ...db.integrations.sms, ...(incoming.sms ?? {}) },
     };
-    persistDb();
+    await persistDbNow();
     const envFlags = getEnvIntegrationFlags();
     res.json({
       integrations: {
@@ -1292,75 +1430,103 @@ async function startServer() {
     });
   });
 
-  router.post('/admin/integrations/test', requireAdmin, (req: AuthedRequest, res: Response) => {
-    const service = String(req.body?.service ?? '');
-    const envFlags = getEnvIntegrationFlags();
-    const db = getDb();
+  router.post(
+    '/admin/integrations/test',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      const service = String(req.body?.service ?? '');
+      const envFlags = getEnvIntegrationFlags();
+      const db = getDb();
 
-    if (service === 'zarinpal') {
-      res.json({
-        ok: true,
-        service,
-        statusText: envFlags.zarinpal
-          ? 'اتصال زنده درگاه زرین‌پال با کلید سرور تایید شد.'
-          : 'حالت آزمایشی (Sandbox) زرین‌پال فعال و آماده تست پرداخت است. برای اتصال عملیاتی، متغیر ZARINPAL_MERCHANT_ID را در سرور تنظیم کنید.',
-      });
-      return;
-    }
-    if (service === 'snapppay') {
-      res.json({
-        ok: true,
-        service,
-        statusText: envFlags.snapppay
-          ? 'اتصال زنده اقساطی اسنپ‌پی برقرار است.'
-          : `سرویس اقساطی ${db.integrations.snapppay.installmentCount} قسطه اسنپ‌پی در حالت Sandbox فعال است. برای اتصال زنده، کلیدهای SNAPPPAY_CLIENT_ID و SNAPPPAY_CLIENT_SECRET را در سرور ثبت کنید.`,
-      });
-      return;
-    }
-    if (service === 'torob') {
-      res.json({
-        ok: true,
-        service,
-        statusText: `فید استاندارد ترب در مسیر ${db.integrations.torob.feedPath} با ${db.products.length} محصول فعال است.`,
-      });
-      return;
-    }
-    if (service === 'sms') {
-      const log = recordSmsDispatch({
-        phone: '09120000000',
-        type: 'test',
-        message: `پیامک آزمایشی اتصال پنل ${db.integrations.sms.provider} فروشگاه آواتک.`,
-      });
-      res.json({
-        ok: true,
-        service,
-        smsLog: log,
-        statusText: envFlags.sms
-          ? 'اتصال زنده پنل پیامکی تایید و پیامک آزمایشی ارسال شد.'
-          : 'پنل پیامکی در حالت آزمایشی فعال است و گزارش ارسال ثبت شد. برای ارسال واقعی، متغیر SMS_API_KEY را در سرور تنظیم کنید.',
-      });
-      return;
-    }
+      if (service === 'postgres') {
+        const result = await testPostgresConnection();
+        res.json({
+          ok: result.ok,
+          service,
+          dbStatus: result.status,
+          statusText: result.statusText,
+        });
+        return;
+      }
 
-    res.status(400).json({ error: 'سرویس نامعتبر است.' });
-  });
+      if (service === 'zarinpal') {
+        res.json({
+          ok: true,
+          service,
+          statusText: envFlags.zarinpal
+            ? 'اتصال زنده درگاه زرین‌پال با کلید سرور تایید شد.'
+            : 'حالت آزمایشی (Sandbox) زرین‌پال فعال و آماده تست پرداخت است. برای اتصال عملیاتی، متغیر ZARINPAL_MERCHANT_ID را در سرور تنظیم کنید.',
+        });
+        return;
+      }
+      if (service === 'snapppay') {
+        res.json({
+          ok: true,
+          service,
+          statusText: envFlags.snapppay
+            ? 'اتصال زنده اقساطی اسنپ‌پی برقرار است.'
+            : `سرویس اقساطی ${db.integrations.snapppay.installmentCount} قسطه اسنپ‌پی در حالت Sandbox فعال است. برای اتصال زنده، کلیدهای SNAPPPAY_CLIENT_ID و SNAPPPAY_CLIENT_SECRET را در سرور ثبت کنید.`,
+        });
+        return;
+      }
+      if (service === 'torob') {
+        res.json({
+          ok: true,
+          service,
+          statusText: `فید استاندارد ترب در مسیر ${db.integrations.torob.feedPath} با ${db.products.length} محصول فعال است.`,
+        });
+        return;
+      }
+      if (service === 'sms') {
+        const log = recordSmsDispatch({
+          phone: '09120000000',
+          type: 'test',
+          message: `پیامک آزمایشی اتصال پنل ${db.integrations.sms.provider} فروشگاه آواتک.`,
+        });
+        res.json({
+          ok: true,
+          service,
+          smsLog: log,
+          statusText: envFlags.sms
+            ? 'اتصال زنده پنل پیامکی تایید و پیامک آزمایشی ارسال شد.'
+            : 'پنل پیامکی در حالت آزمایشی فعال است و گزارش ارسال ثبت شد. برای ارسال واقعی، متغیر SMS_API_KEY را در سرور تنظیم کنید.',
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'سرویس نامعتبر است.' });
+    }
+  );
 
   app.use('/api', router);
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const distDir = path.resolve(process.cwd(), 'dist');
+  // Serve studio product & banner images in both dev and production (Paasta Cloud)
+  const srcAssetsDir = path.resolve(process.cwd(), 'src/assets');
+  const publicAssetsDir = path.resolve(process.cwd(), 'public/assets');
+  if (fs.existsSync(srcAssetsDir)) {
+    app.use('/src/assets', express.static(srcAssetsDir));
+  }
+  if (fs.existsSync(publicAssetsDir)) {
+    app.use('/assets', express.static(publicAssetsDir));
+  }
 
-  if (!isProd) {
+  const isProd = process.env.NODE_ENV === 'production';
+  const runningCompiledServer = Boolean(process.argv[1]?.endsWith('server.js'));
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+
+  if ((isProd || runningCompiledServer) && fs.existsSync(distIndex)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(distIndex);
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
   const PORT = Number(process.env.PORT) || 3000;

@@ -8,6 +8,7 @@ import {
   filterProductsForAdmin,
   generateProductSku,
   getLowStockProducts,
+  parsePostgresConnectionSummary,
   slugifyCategoryId,
 } from './adminHelpers';
 import type { Order, Product } from '../types/store';
@@ -191,4 +192,43 @@ describe('admin helper utilities', () => {
     assert.ok(csv.includes('AVA-1001'));
     assert.ok(csv.includes('علی رضایی'));
   });
+
+  it('parses Paasta Cloud PostgreSQL 17 DATABASE_URL and PG*/DB_* env variables accurately', () => {
+    const fromUrl = parsePostgresConnectionSummary({
+      DATABASE_URL: 'postgresql://paasta:test-secret@database-62849d78-edc:5432/paasta',
+    });
+    assert.equal(fromUrl.configured, true);
+    assert.equal(fromUrl.host, 'database-62849d78-edc');
+    assert.equal(fromUrl.port, 5432);
+    assert.equal(fromUrl.database, 'paasta');
+    assert.equal(fromUrl.username, 'paasta');
+    assert.equal(fromUrl.password, 'test-secret');
+
+    const fromPgVars = parsePostgresConnectionSummary({
+      PGHOST: 'database-62849d78-edc',
+      PGPORT: '5432',
+      PGDATABASE: 'paasta',
+      PGUSER: 'paasta',
+      PGSSLMODE: 'require',
+    });
+    assert.equal(fromPgVars.configured, true);
+    assert.equal(fromPgVars.sslMode, 'require');
+
+    const fromPaastaDbVars = parsePostgresConnectionSummary({
+      DB_HOST: 'database-62849d78-edc',
+      DB_PORT: '5432',
+      DB_DATABASE: 'paasta',
+      DB_USERNAME: 'paasta',
+      DB_PASSWORD: 'test-db-password',
+    });
+    assert.equal(fromPaastaDbVars.configured, true);
+    assert.equal(fromPaastaDbVars.host, 'database-62849d78-edc');
+    assert.equal(fromPaastaDbVars.username, 'paasta');
+    assert.equal(fromPaastaDbVars.password, 'test-db-password');
+
+    const unconfigured = parsePostgresConnectionSummary({});
+    assert.equal(unconfigured.configured, false);
+    assert.equal(unconfigured.host, 'database-62849d78-edc');
+  });
 });
+

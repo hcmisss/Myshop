@@ -12,6 +12,7 @@ import type { CategoryItem, SiteConfig, UserAccount } from '../types/store';
 import { toPersianDigits } from '../utils/pricing';
 import { normalizeAppearance } from '../utils/appearance';
 import { DEFAULT_CATEGORIES } from '../utils/adminHelpers';
+import { hasAdminToken } from '../services/api';
 import { CategoryIcon } from './CategoryIcon';
 
 export type AppRoute =
@@ -248,17 +249,19 @@ export function Header({
               پنل کاربری
             </button>
 
-            <button
-              type="button"
-              onClick={() => handleGo({ view: 'admin' })}
-              className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
-                route.view === 'admin'
-                  ? 'bg-white/18 text-white'
-                  : 'text-indigo-100/80 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              پنل مدیریت
-            </button>
+            {(hasAdminToken() || route.view === 'admin') && (
+              <button
+                type="button"
+                onClick={() => handleGo({ view: 'admin' })}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+                  route.view === 'admin'
+                    ? 'bg-white/18 text-white'
+                    : 'text-indigo-100/80 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                پنل مدیریت
+              </button>
+            )}
           </nav>
 
           {/* Left: Quick Brand Shortcuts + All Products Pill */}

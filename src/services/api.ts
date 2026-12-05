@@ -1,6 +1,7 @@
 import type {
   CategoryItem,
   Coupon,
+  DatabaseStatusInfo,
   IntegrationsConfig,
   Order,
   PaymentMethod,
@@ -45,6 +46,7 @@ export interface AdminDashboardResponse {
   siteConfig: SiteConfig;
   storeSettings: StoreSettings;
   integrations: IntegrationsConfig;
+  dbStatus?: DatabaseStatusInfo;
   smsLogs: SmsLogEntry[];
   analytics: SalesAnalytics;
 }
@@ -184,6 +186,16 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
 
+  adminChangePassword: (newPassword: string) =>
+    request<{ ok: boolean; message: string }>(
+      '/api/admin/change-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
+      },
+      'admin'
+    ),
+
   adminDashboard: () => request<AdminDashboardResponse>('/api/admin/dashboard', {}, 'admin'),
 
   adminCreateProduct: (product: Partial<Product>) =>
@@ -314,8 +326,14 @@ export const api = {
       'admin'
     ),
 
-  adminTestIntegration: (service: 'zarinpal' | 'snapppay' | 'torob' | 'sms') =>
-    request<{ ok: boolean; service: string; statusText: string; smsLog?: SmsLogEntry }>(
+  adminTestIntegration: (service: 'zarinpal' | 'snapppay' | 'torob' | 'sms' | 'postgres') =>
+    request<{
+      ok: boolean;
+      service: string;
+      statusText: string;
+      smsLog?: SmsLogEntry;
+      dbStatus?: DatabaseStatusInfo;
+    }>(
       '/api/admin/integrations/test',
       { method: 'POST', body: JSON.stringify({ service }) },
       'admin'

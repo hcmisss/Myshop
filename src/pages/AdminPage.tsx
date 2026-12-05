@@ -5,6 +5,7 @@ import {
   BarChart3,
   CheckCircle2,
   Clock,
+  Database,
   FolderTree,
   Lock,
   MessageSquare,
@@ -21,6 +22,7 @@ import {
 import type {
   CategoryItem,
   Coupon,
+  DatabaseStatusInfo,
   IntegrationsConfig,
   Order,
   PaymentStatus,
@@ -114,6 +116,7 @@ export function AdminPage({
   const [siteConfig, setSiteConfig] = useState<SiteConfig | null>(null);
   const [storeSettings, setStoreSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
   const [integrations, setIntegrations] = useState<IntegrationsConfig | null>(null);
+  const [dbStatus, setDbStatus] = useState<DatabaseStatusInfo | null>(null);
   const [smsLogs, setSmsLogs] = useState<SmsLogEntry[]>([]);
   const [analytics, setAnalytics] = useState<SalesAnalytics | null>(null);
 
@@ -127,6 +130,8 @@ export function AdminPage({
   // Integration Test Feedback & Torob Preview
   const [testFeedback, setTestFeedback] = useState<Record<string, string>>({});
   const [torobPreview, setTorobPreview] = useState<string>('');
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [adminPassMsg, setAdminPassMsg] = useState('');
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -148,6 +153,7 @@ export function AdminPage({
       setSiteConfig(data.siteConfig);
       setStoreSettings(data.storeSettings ?? DEFAULT_STORE_SETTINGS);
       setIntegrations(data.integrations);
+      setDbStatus(data.dbStatus ?? null);
       setSmsLogs(data.smsLogs);
       setAnalytics(data.analytics);
     } catch (err) {
@@ -374,10 +380,15 @@ export function AdminPage({
     }
   };
 
-  const handleTestService = async (service: 'zarinpal' | 'snapppay' | 'torob' | 'sms') => {
+  const handleTestService = async (
+    service: 'zarinpal' | 'snapppay' | 'torob' | 'sms' | 'postgres'
+  ) => {
     try {
       const res = await api.adminTestIntegration(service);
       setTestFeedback((prev) => ({ ...prev, [service]: res.statusText }));
+      if (res.dbStatus) {
+        setDbStatus(res.dbStatus);
+      }
       if (res.smsLog) {
         setSmsLogs((prev) => [res.smsLog!, ...prev]);
       }
@@ -391,6 +402,24 @@ export function AdminPage({
         [service]: err instanceof Error ? err.message : 'خطا در تست اتصال.',
       }));
     }
+  };
+
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminPassMsg('');
+    try {
+      const res = await api.adminChangePassword(newAdminPassword);
+      setNewAdminPassword('');
+      setAdminPassMsg(res.message);
+      flash(res.message);
+    } catch (err) {
+      setAdminPassMsg(err instanceof Error ? err.message : 'خطا در تغییر رمز مدیریت.');
+    }
+  };
+
+  const handleAdminLogout = () => {
+    setAdminToken(null);
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
   };
 
   // ---- Admin Auth Gate ----
@@ -486,15 +515,25 @@ export function AdminPage({
             <p className="text-xs font-semibold text-sky-700">مرکز کنترل کامل فروشگاه</p>
             <h1 className="text-3xl font-extrabold text-slate-950 mt-1">پنل مدیریت ادمین</h1>
           </div>
-          {toast && (
-            <div
-              role="status"
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800"
+          <div className="flex items-center gap-3">
+            {toast && (
+              <div
+                role="status"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{toast}</span>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={handleAdminLogout}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:border-rose-300 hover:text-rose-700 transition-colors"
             >
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>{toast}</span>
-            </div>
-          )}
+              <Lock className="h-3.5 w-3.5" />
+              <span>قفل و خروج از پنل</span>
+            </button>
+          </div>
         </div>
 
         {/* Admin Tab Navigation */}
@@ -1140,9 +1179,128 @@ export function AdminPage({
           </div>
         )}
 
-        {/* TAB 7: IRANIAN PAYMENT GATEWAY, SNAPP PAY, TOROB API & SMS PANEL */}
+        {/* TAB 7: IRANIAN PAYMENT GATEWAY, SNAPP PAY, TOROB API, SMS PANEL & POSTGRESQL 17 */}
         {!loadingDash && tab === 'integrations' && integrations && (
           <div className="space-y-6">
+            {/* PostgreSQL 17 (Paasta Cloud) Database Card */}
+            <div className="liquid-glass-strong rounded-3xl p-6 space-y-4 border border-sky-200/80">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="h-11 w-11 rounded-2xl bg-sky-600 text-white flex items-center justify-center shadow-sm">
+                    <Database className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-extrabold text-slate-950">
+                      دیتابیس PostgreSQL 17 (پاستا کلود - Paasta Cloud)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      اتصال خودکار از طریق متغیر محیطی{' '}
+                      <code className="font-mono text-slate-800">DATABASE_URL</code> و همگام‌سازی تراکنشی ۸ جدول فروشگاهی
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`px-3 py-1 rounded-xl text-xs font-extrabold ${
+                      dbStatus?.connected
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-sky-100 text-sky-800'
+                    }`}
+                  >
+                    {dbStatus?.connected
+                      ? 'متصل به PostgreSQL 17 (پاستا کلود)'
+                      : 'آماده اتصال خودکار در شبکه پاستا کلود'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleTestService('postgres')}
+                    className="px-4 py-2 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 transition-colors"
+                  >
+                    تست اتصال و همگام‌سازی PostgreSQL
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-2xl bg-white/80 border border-slate-200/70 p-3 space-y-1">
+                  <span className="text-slate-400 block">Host (شبکه پاستا)</span>
+                  <code className="font-mono font-bold text-slate-900 block" dir="ltr">
+                    {dbStatus?.host || 'database-62849d78-edc'}:{dbStatus?.port || 5432}
+                  </code>
+                </div>
+                <div className="rounded-2xl bg-white/80 border border-slate-200/70 p-3 space-y-1">
+                  <span className="text-slate-400 block">Database / User</span>
+                  <code className="font-mono font-bold text-slate-900 block" dir="ltr">
+                    {dbStatus?.database || 'paasta'} / {dbStatus?.username || 'paasta'}
+                  </code>
+                </div>
+                <div className="rounded-2xl bg-white/80 border border-slate-200/70 p-3 space-y-1">
+                  <span className="text-slate-400 block">موتور ذخیره‌سازی فعلی</span>
+                  <span className="font-bold text-slate-900 block">
+                    {dbStatus?.connected
+                      ? dbStatus.serverVersion || 'PostgreSQL 17'
+                      : 'کش محلی + آماده DATABASE_URL'}
+                  </span>
+                </div>
+                <div className="rounded-2xl bg-white/80 border border-slate-200/70 p-3 space-y-1">
+                  <span className="text-slate-400 block">جداول رابطه‌ای خودکار</span>
+                  <span className="font-bold text-emerald-700 block">
+                    {toPersianDigits(dbStatus?.tablesCount ?? 8)} جدول (Products, Orders, ...)
+                  </span>
+                </div>
+              </div>
+
+              {testFeedback.postgres && (
+                <p className="text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-2xl p-3.5 leading-6">
+                  {testFeedback.postgres}
+                </p>
+              )}
+            </div>
+
+            {/* Admin Security & Custom Password Change Card */}
+            <form
+              onSubmit={handleChangeAdminPassword}
+              className="liquid-glass rounded-3xl p-6 space-y-4 border border-slate-200/80"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="h-10 w-10 rounded-2xl bg-slate-900 text-white flex items-center justify-center">
+                    <Lock className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-extrabold text-slate-950">
+                      امنیت پنل مدیریت و تعیین رمز اختصاصی ادمین
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      مجهز به قفل ضد هک (محدودیت ۵ تلاش ناموفق) و ذخیره رمزنگاری‌شده (Scrypt) در دیتابیس PostgreSQL 17
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    minLength={8}
+                    required
+                    value={newAdminPassword}
+                    onChange={(e) => setNewAdminPassword(e.target.value)}
+                    placeholder="رمز عبور جدید ادمین (حداقل ۸ کاراکتر)"
+                    className="w-64 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 transition-colors shrink-0"
+                  >
+                    بروزرسانی رمز مدیریت
+                  </button>
+                </div>
+              </div>
+              {adminPassMsg && (
+                <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                  {adminPassMsg}
+                </p>
+              )}
+            </form>
+
             <form onSubmit={handleSaveIntegrations} className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* ZarinPal */}
               <div className="liquid-glass rounded-3xl p-6 space-y-4">
