@@ -4073,6 +4073,13 @@ async function startServer() {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`AvaTech Store Server running on http://localhost:${PORT}`);
   });
+  if ((isProd || runningCompiledServer) && PORT !== 8080) {
+    const secondaryServer = app.listen(8080, "0.0.0.0", () => {
+      console.log("AvaTech Store Server also listening on port 8080 for Paasta Cloud ingress");
+    });
+    secondaryServer.on("error", () => {
+    });
+  }
 }
 startServer().catch((err) => {
   console.error("Server boot error:", err);

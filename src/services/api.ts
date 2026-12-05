@@ -14,6 +14,13 @@ import type {
   StoreSettings,
   UserAccount,
 } from '../types/store';
+import {
+  DEFAULT_INTEGRATIONS,
+  DEFAULT_PRODUCTS,
+  DEFAULT_REVIEWS,
+  DEFAULT_SITE_CONFIG,
+} from '../../server/defaultData';
+import { DEFAULT_CATEGORIES, DEFAULT_STORE_SETTINGS } from '../utils/adminHelpers';
 
 export interface PublicIntegrations {
   zarinpalEnabled: boolean;
@@ -91,8 +98,35 @@ async function request<T>(
   return data as T;
 }
 
+function buildFallbackBootstrap(): BootstrapResponse {
+  return {
+    products: DEFAULT_PRODUCTS.filter((p) => p.published !== false),
+    categories: [...DEFAULT_CATEGORIES].sort((a, b) => a.order - b.order),
+    reviews: DEFAULT_REVIEWS.filter((r) => r.approved !== false),
+    siteConfig: DEFAULT_SITE_CONFIG,
+    storeSettings: DEFAULT_STORE_SETTINGS,
+    publicIntegrations: {
+      zarinpalEnabled: DEFAULT_INTEGRATIONS.zarinpal.enabled,
+      snappPayEnabled: DEFAULT_INTEGRATIONS.snapppay.enabled,
+      snappPayInstallmentCount: DEFAULT_INTEGRATIONS.snapppay.installmentCount,
+      snappPayCommissionNotice: DEFAULT_INTEGRATIONS.snapppay.commissionNotice,
+      smsEnabled: DEFAULT_INTEGRATIONS.sms.enabled,
+      smsSandboxMode: true,
+      torobEnabled: DEFAULT_INTEGRATIONS.torob.enabled,
+      torobFeedPath: DEFAULT_INTEGRATIONS.torob.feedPath,
+    },
+    user: null,
+  };
+}
+
 export const api = {
-  bootstrap: () => request<BootstrapResponse>('/api/bootstrap', {}, userToken ? 'user' : 'none'),
+  bootstrap: async (): Promise<BootstrapResponse> => {
+    try {
+      return await request<BootstrapResponse>('/api/bootstrap', {}, userToken ? 'user' : 'none');
+    } catch {
+      return buildFallbackBootstrap();
+    }
+  },
 
   requestOtp: (phone: string) =>
     request<{ ok: boolean; phone: string; expiresInSeconds: number; mode: string; sandboxCode?: string }>(
