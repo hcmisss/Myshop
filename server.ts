@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
+import helmet from 'helmet';
 import path from 'path';
 import type {
   CategoryIconKey,
@@ -35,11 +36,13 @@ import {
   getDatabaseStatus,
   getDb,
   getEnvIntegrationFlags,
+  getNextOrderNumber,
   getServerAdminSecretFromEnv,
   hashSecret,
   isSafeMediaUrl,
   persistDbNow,
   recordSmsDispatch,
+  sanitizeOrderForClient,
   sanitizeUser,
   signSessionToken,
   startBackgroundDbInit,
@@ -49,6 +52,7 @@ import {
   verifySessionToken,
   type SessionPayload,
 } from './server/store';
+import { InMemoryRateLimiter } from './server/rateLimiter';
 
 dotenv.config();
 
@@ -62,10 +66,20 @@ function extractBearerToken(req: Request): string | undefined {
   return header.slice(7).trim();
 }
 
+function isValidAdminSession(verified: SessionPayload | null): verified is SessionPayload {
+  if (!verified || verified.role !== 'admin') return false;
+  const currentVersion = getDb().adminTokenVersion || 1;
+  return verified.ver === currentVersion;
+}
+
 function attachOptionalSession(req: AuthedRequest, _res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
   const verified = verifySessionToken(token);
   if (verified) {
+    if (verified.role === 'admin' && !isValidAdminSession(verified)) {
+      next();
+      return;
+    }
     req.session = verified;
   }
   next();
@@ -78,6 +92,10 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'برای انجام این عملیات لطفاً وارد حساب کاربری خود شوید.' });
     return;
   }
+  if (verified.role === 'admin' && !isValidAdminSession(verified)) {
+    res.status(401).json({ error: 'نشست مدیریت منقضی شده است. لطفاً مجدداً وارد شوید.' });
+    return;
+  }
   req.session = verified;
   next();
 }
@@ -85,7 +103,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
   const verified = verifySessionToken(token);
-  if (!verified || verified.role !== 'admin') {
+  if (!isValidAdminSession(verified)) {
     res.status(403).json({ error: 'دسترسی مدیریت احراز نشده است.' });
     return;
   }
@@ -104,50 +122,20 @@ function safeCompareStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-interface LoginAttemptTracker {
-  failures: number;
-  lockedUntil: number;
+function getPaymentMode(): 'sandbox' | 'live' {
+  return (process.env.PAYMENT_MODE || 'sandbox').trim().toLowerCase() === 'live'
+    ? 'live'
+    : 'sandbox';
 }
 
-const adminLoginRateLimit = new Map<string, LoginAttemptTracker>();
-
-function getClientIpKey(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || 'unknown-ip';
+function getClientIp(req: Request): string {
+  return req.ip || 'unknown-ip';
 }
 
-function checkAdminRateLimit(req: Request): { allowed: boolean; retryAfterSeconds?: number } {
-  const key = getClientIpKey(req);
-  const rec = adminLoginRateLimit.get(key);
-  if (!rec) return { allowed: true };
-  if (rec.lockedUntil > Date.now()) {
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.ceil((rec.lockedUntil - Date.now()) / 1000),
-    };
-  }
-  if (rec.lockedUntil !== 0 && rec.lockedUntil <= Date.now()) {
-    adminLoginRateLimit.delete(key);
-  }
-  return { allowed: true };
-}
-
-function recordAdminLoginFailure(req: Request): void {
-  const key = getClientIpKey(req);
-  const rec = adminLoginRateLimit.get(key) ?? { failures: 0, lockedUntil: 0 };
-  rec.failures += 1;
-  if (rec.failures >= 5) {
-    rec.lockedUntil = Date.now() + 10 * 60 * 1000; // 10 minutes lockout
-  }
-  adminLoginRateLimit.set(key, rec);
-}
-
-function clearAdminLoginFailures(req: Request): void {
-  adminLoginRateLimit.delete(getClientIpKey(req));
-}
+const rateLimiter = new InMemoryRateLimiter();
+const LOCKOUT_15_MIN_MS = 15 * 60 * 1000;
+const ONE_MINUTE_MS = 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
 
 async function startServer() {
   // Initialize local cache immediately and connect PostgreSQL 17 concurrently
@@ -155,7 +143,27 @@ async function startServer() {
   void startBackgroundDbInit();
 
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  const parsedHops = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? '1', 10);
+  app.set('trust proxy', Number.isFinite(parsedHops) && parsedHops >= 0 ? parsedHops : 1);
+
+  const isProdEnv = process.env.NODE_ENV === 'production';
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      frameguard: isProdEnv ? { action: 'sameorigin' } : false,
+    })
+  );
+
+  // Scoped JSON payload size limits: 8mb only for /api/admin, 100kb for public routes
+  const adminJsonParser = express.json({ limit: '8mb' });
+  const publicJsonParser = express.json({ limit: '100kb' });
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/admin')) {
+      adminJsonParser(req, res, next);
+      return;
+    }
+    publicJsonParser(req, res, next);
+  });
 
   const router = express.Router();
 
@@ -165,17 +173,14 @@ async function startServer() {
     next();
   });
 
-  // ---- Health & PostgreSQL 17 Readiness Check (Paasta Cloud) ----
+  // ---- Minimal Public Health Check (no infrastructure metadata leaked) ----
   router.get('/health', (_req: Request, res: Response) => {
-    const status = getDatabaseStatus();
-    res.json({
-      ok: true,
-      engine: status.engine,
-      postgresConnected: status.connected,
-      postgresConfigured: status.configured,
-      host: status.host,
-      database: status.database,
-    });
+    res.json({ ok: true });
+  });
+
+  // ---- Detailed Health Check (Admin Only) ----
+  router.get('/admin/health', requireAdmin, (_req: AuthedRequest, res: Response) => {
+    res.json({ ok: true, dbStatus: getDatabaseStatus() });
   });
 
   // ---- Public Storefront Bootstrap ----
@@ -205,6 +210,7 @@ async function startServer() {
         smsSandboxMode: !envFlags.sms,
         torobEnabled: db.integrations.torob.enabled,
         torobFeedPath: db.integrations.torob.feedPath,
+        paymentMode: getPaymentMode(),
       },
       user: currentUser,
     });
@@ -248,6 +254,23 @@ async function startServer() {
 
   // ---- Customer Auth (SMS OTP + Phone/Password) ----
   router.post('/auth/request-otp', (req: Request, res: Response) => {
+    const envFlags = getEnvIntegrationFlags();
+    if (isProdEnv && !envFlags.sms) {
+      res.status(503).json({
+        error: 'ورود با کد پیامکی در حال حاضر غیرفعال است. لطفاً از بخش ورود با رمز عبور یا ثبت‌نام استفاده کنید.',
+      });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const ipLimit = rateLimiter.checkWindowLimit(`otp-ip:${clientIp}`, 10, ONE_HOUR_MS);
+    if (!ipLimit.allowed) {
+      res.status(429).json({
+        error: `تعداد درخواست‌های کد تایید از این نشانی بیش از حد مجاز است. لطفاً ${ipLimit.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+      });
+      return;
+    }
+
     const rawPhone = String(req.body?.phone ?? '');
     const phone = normalizeDigitsToEnglish(rawPhone).replace(/[\s-]/g, '');
     if (!validateIranianPhone(phone)) {
@@ -255,15 +278,30 @@ async function startServer() {
       return;
     }
 
-    const db = getDb();
-    const { code, expiresInSeconds } = createOtpForPhone(phone);
-    const message = db.integrations.sms.otpTemplate.replace('{code}', code);
-    const envFlags = getEnvIntegrationFlags();
+    const phoneShortLimit = rateLimiter.checkWindowLimit(`otp-phone-60s:${phone}`, 1, ONE_MINUTE_MS);
+    if (!phoneShortLimit.allowed) {
+      res.status(429).json({
+        error: `برای درخواست مجدد کد تایید لطفاً ${phoneShortLimit.retryAfterSeconds} ثانیه صبر کنید.`,
+      });
+      return;
+    }
 
+    const phoneHourLimit = rateLimiter.checkWindowLimit(`otp-phone-1h:${phone}`, 5, ONE_HOUR_MS);
+    if (!phoneHourLimit.allowed) {
+      res.status(429).json({
+        error: 'تعداد درخواست کد تایید برای این شماره در یک ساعت گذشته به حداکثر رسیده است.',
+      });
+      return;
+    }
+
+    const { code, expiresInSeconds } = createOtpForPhone(phone);
+    const allowSandboxOtp = !isProdEnv && process.env.ALLOW_SANDBOX_OTP === 'true';
+
+    // Never store plaintext OTP codes in smsLogs
     recordSmsDispatch({
       phone,
       type: 'otp',
-      message: envFlags.sms ? 'کد تایید ورود به شماره موبایل ارسال شد.' : message,
+      message: 'کد تایید ورود به شماره موبایل ارسال شد.',
     });
 
     res.json({
@@ -271,8 +309,7 @@ async function startServer() {
       phone,
       expiresInSeconds,
       mode: envFlags.sms ? 'live' : 'sandbox',
-      // Only return sandbox preview code when no live SMS_API_KEY secret is configured
-      ...(envFlags.sms ? {} : { sandboxCode: code }),
+      ...(allowSandboxOtp && !envFlags.sms ? { sandboxCode: code } : {}),
     });
   });
 
@@ -286,11 +323,22 @@ async function startServer() {
       return;
     }
 
+    const otpLockKey = `otp-verify:${phone}`;
+    const lockout = rateLimiter.checkLockout(otpLockKey);
+    if (!lockout.allowed) {
+      res.status(429).json({
+        error: `تعداد تلاش‌های ناموفق برای این شماره بیش از حد مجاز است. لطفاً ${lockout.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+      });
+      return;
+    }
+
     const check = verifyOtpForPhone(phone, code);
     if (!check.ok) {
+      rateLimiter.recordFailure(otpLockKey, 5, LOCKOUT_15_MIN_MS);
       res.status(400).json({ error: check.error });
       return;
     }
+    rateLimiter.clearFailures(otpLockKey);
 
     const db = getDb();
     let user = db.users.find((u) => u.phone === phone);
@@ -299,6 +347,7 @@ async function startServer() {
         id: `user-${Date.now()}-${crypto.randomInt(100, 999)}`,
         fullName: fullNameInput || `کاربر ${phone.slice(-4)}`,
         phone,
+        phoneVerified: true,
         email: '',
         city: 'تهران',
         address: '',
@@ -312,9 +361,19 @@ async function startServer() {
     } else if (!user.active) {
       res.status(403).json({ error: 'حساب کاربری شما توسط مدیریت غیرفعال شده است.' });
       return;
-    } else if (fullNameInput && user.fullName.startsWith('کاربر ')) {
-      user.fullName = fullNameInput;
-      await persistDbNow();
+    } else {
+      let dirty = false;
+      if (!user.phoneVerified) {
+        user.phoneVerified = true;
+        dirty = true;
+      }
+      if (fullNameInput && user.fullName.startsWith('کاربر ')) {
+        user.fullName = fullNameInput;
+        dirty = true;
+      }
+      if (dirty) {
+        await persistDbNow();
+      }
     }
 
     const token = signSessionToken({ sub: user.id, role: 'customer', phone: user.phone }, 48);
@@ -322,6 +381,15 @@ async function startServer() {
   });
 
   router.post('/auth/register-password', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const regLimit = rateLimiter.checkWindowLimit(`register-ip:${clientIp}`, 5, ONE_HOUR_MS);
+    if (!regLimit.allowed) {
+      res.status(429).json({
+        error: `تعداد تلاش‌های ثبت‌نام از این نشانی بیش از حد مجاز است. لطفاً ${regLimit.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+      });
+      return;
+    }
+
     const fullName = String(req.body?.fullName ?? '').trim();
     const phone = normalizeDigitsToEnglish(String(req.body?.phone ?? '')).replace(/[\s-]/g, '');
     const password = String(req.body?.password ?? '');
@@ -349,13 +417,14 @@ async function startServer() {
       id: `user-${Date.now()}-${crypto.randomInt(100, 999)}`,
       fullName,
       phone,
+      phoneVerified: false,
       email: String(req.body?.email ?? '').trim(),
       city: 'تهران',
       address: '',
       postalCode: '',
       role: 'customer' as const,
       active: true,
-      passwordHash: hashSecret(password),
+      passwordHash: await hashSecret(password),
       createdAt: new Date().toISOString(),
     };
 
@@ -366,7 +435,7 @@ async function startServer() {
     res.status(201).json({ token, user: sanitizeUser(newUser) });
   });
 
-  router.post('/auth/login-password', (req: Request, res: Response) => {
+  router.post('/auth/login-password', async (req: Request, res: Response) => {
     const phone = normalizeDigitsToEnglish(String(req.body?.phone ?? '')).replace(/[\s-]/g, '');
     const password = String(req.body?.password ?? '');
     if (!validateIranianPhone(phone) || !password) {
@@ -374,9 +443,21 @@ async function startServer() {
       return;
     }
 
+    const loginKey = `login-pass:${phone}:${getClientIp(req)}`;
+    const lockout = rateLimiter.checkLockout(loginKey);
+    if (!lockout.allowed) {
+      res.status(429).json({
+        error: `به دلیل تلاش‌های ناموفق متوالی، ورود موقتاً مسدود شده است (${lockout.retryAfterSeconds} ثانیه).`,
+      });
+      return;
+    }
+
     const db = getDb();
     const user = db.users.find((u) => u.phone === phone);
-    if (!user || !user.passwordHash || !verifySecret(password, user.passwordHash)) {
+    const passwordMatches =
+      user && user.passwordHash ? await verifySecret(password, user.passwordHash) : false;
+    if (!user || !passwordMatches) {
+      rateLimiter.recordFailure(loginKey, 5, LOCKOUT_15_MIN_MS);
       res.status(401).json({ error: 'شماره موبایل یا رمز عبور اشتباه است.' });
       return;
     }
@@ -385,6 +466,7 @@ async function startServer() {
       return;
     }
 
+    rateLimiter.clearFailures(loginKey);
     const token = signSessionToken({ sub: user.id, role: 'customer', phone: user.phone }, 48);
     res.json({ token, user: sanitizeUser(user) });
   });
@@ -431,7 +513,7 @@ async function startServer() {
     res.json({ user: sanitizeUser(user) });
   });
 
-  // ---- Registered-User Reviews ----
+  // ---- Registered-User Reviews (1 per user per product + 5/hour rate limit) ----
   router.post('/products/:id/reviews', requireAuth, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const product = db.products.find((p) => p.id === req.params.id);
@@ -442,6 +524,14 @@ async function startServer() {
     const user = db.users.find((u) => u.id === req.session?.sub);
     if (!user) {
       res.status(401).json({ error: 'برای ثبت نظر ابتدا وارد حساب کاربری خود شوید.' });
+      return;
+    }
+
+    const reviewLimit = rateLimiter.checkWindowLimit(`review-user:${user.id}`, 5, ONE_HOUR_MS);
+    if (!reviewLimit.allowed) {
+      res.status(429).json({
+        error: `حداکثر ۵ دیدگاه در هر ساعت قابل ثبت است. لطفاً ${reviewLimit.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+      });
       return;
     }
 
@@ -456,6 +546,19 @@ async function startServer() {
       return;
     }
 
+    const autoApprove = db.storeSettings.autoApproveReviews === true;
+    const existing = db.reviews.find((r) => r.productId === product.id && r.userId === user.id);
+    if (existing) {
+      existing.userName = user.fullName;
+      existing.rating = Math.round(rating);
+      existing.comment = comment;
+      existing.approved = autoApprove;
+      existing.createdAt = new Date().toISOString();
+      await persistDbNow();
+      res.status(200).json({ review: existing, updated: true });
+      return;
+    }
+
     const review: ProductReview = {
       id: `rev-${Date.now()}-${crypto.randomInt(100, 999)}`,
       productId: product.id,
@@ -463,25 +566,35 @@ async function startServer() {
       userName: user.fullName,
       rating: Math.round(rating),
       comment,
-      approved: db.storeSettings.autoApproveReviews !== false,
+      approved: autoApprove,
       createdAt: new Date().toISOString(),
     };
     db.reviews.unshift(review);
     await persistDbNow();
 
-    res.status(201).json({ review });
+    res.status(201).json({ review, updated: false });
   });
 
-  // ---- Coupons Validation ----
+  // ---- Coupons Validation (minimal response + rate limit) ----
   router.post('/coupons/validate', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const couponLimit = rateLimiter.checkWindowLimit(`coupon-ip:${clientIp}`, 30, ONE_MINUTE_MS);
+    if (!couponLimit.allowed) {
+      res.status(429).json({
+        valid: false,
+        error: `تعداد درخواست‌های بررسی کد تخفیف بیش از حد مجاز است. لطفاً ${couponLimit.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+      });
+      return;
+    }
+
     const code = String(req.body?.code ?? '').trim().toUpperCase();
     const paymentMethod: PaymentMethod = req.body?.paymentMethod === 'snapppay' ? 'snapppay' : 'cash';
     const eligibleSubtotal = Number(req.body?.subtotal ?? 0);
 
-    if (paymentMethod === 'snapppay') {
+    if (!code || paymentMethod === 'snapppay') {
       res.status(400).json({
         valid: false,
-        error: 'در پرداخت قسطی اسنپ‌پی امکان اعمال کد تخفیف وجود ندارد.',
+        error: 'کد تخفیف نامعتبر یا غیرقابل اعمال است.',
       });
       return;
     }
@@ -490,13 +603,16 @@ async function startServer() {
     const coupon = db.coupons.find((c) => c.code.toUpperCase() === code);
     const check = validateCouponForAmount(coupon, eligibleSubtotal);
     if (!check.valid || !coupon) {
-      res.status(400).json({ valid: false, error: check.reason || 'کد تخفیف نامعتبر است.' });
+      res.status(400).json({
+        valid: false,
+        error: 'کد تخفیف نامعتبر یا غیرقابل اعمال است.',
+      });
       return;
     }
 
     res.json({
       valid: true,
-      coupon,
+      code: coupon.code,
       discountAmount: check.discountAmount,
     });
   });
@@ -506,6 +622,21 @@ async function startServer() {
     '/payments/initiate',
     attachOptionalSession,
     async (req: AuthedRequest, res: Response) => {
+      const clientIp = getClientIp(req);
+      const payLimit = rateLimiter.checkWindowLimit(`pay-init-ip:${clientIp}`, 10, ONE_MINUTE_MS);
+      if (!payLimit.allowed) {
+        res.status(429).json({
+          error: `تعداد درخواست‌های ثبت سفارش بیش از حد مجاز است. لطفاً ${payLimit.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
+        });
+        return;
+      }
+
+      const paymentMode = getPaymentMode();
+      if (paymentMode === 'live') {
+        res.status(503).json({ error: 'درگاه پرداخت هنوز فعال نشده است.' });
+        return;
+      }
+
       const db = getDb();
       const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
       const paymentMethod: PaymentMethod =
@@ -542,9 +673,10 @@ async function startServer() {
         return;
       }
 
-      // Authoritative server-side price calculation
+      // Authoritative server-side price & stock calculation
       const orderItems: OrderItem[] = [];
       const cartForCalc = [];
+      const requestedQtyByProduct = new Map<string, number>();
 
       for (const item of rawItems) {
         const product = db.products.find((p) => p.id === item.productId);
@@ -553,10 +685,12 @@ async function startServer() {
           res.status(400).json({ error: 'یکی از محصولات سبد خرید دیگر موجود نیست.' });
           return;
         }
-        if (product.stock < qty) {
+        const totalRequestedForProd = (requestedQtyByProduct.get(product.id) ?? 0) + qty;
+        if (product.stock < totalRequestedForProd) {
           res.status(400).json({ error: `موجودی محصول «${product.title}» کافی نیست.` });
           return;
         }
+        requestedQtyByProduct.set(product.id, totalRequestedForProd);
 
         const selectedColor = item.selectedColorId
           ? product.colors.find((c) => c.id === item.selectedColorId)
@@ -609,7 +743,8 @@ async function startServer() {
         db.integrations.snapppay.installmentCount
       );
 
-      const orderNumber = `AVA-${140505 + db.orders.length}`;
+      const orderNumber = getNextOrderNumber();
+      const orderToken = crypto.randomBytes(24).toString('hex');
       const order: Order = {
         id: `ord-${Date.now()}-${crypto.randomInt(100, 999)}`,
         orderNumber,
@@ -636,6 +771,8 @@ async function startServer() {
             }
           : {}),
         smsSent: false,
+        isSandbox: true,
+        orderToken,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -649,24 +786,35 @@ async function startServer() {
         .toUpperCase()}`;
 
       res.status(201).json({
-        order,
+        order: sanitizeOrderForClient(order),
+        orderToken,
         gateway: {
           provider: order.paymentGateway,
           authority,
           amount: order.finalPayable,
-          mode:
-            order.paymentGateway === 'snapppay'
-              ? db.integrations.snapppay.mode
-              : db.integrations.zarinpal.mode,
+          mode: 'sandbox',
+          isSandbox: true,
         },
       });
     }
   );
 
   router.post('/payments/verify', async (req: Request, res: Response) => {
+    const paymentMode = getPaymentMode();
+    if (paymentMode === 'live') {
+      res.status(503).json({ error: 'درگاه پرداخت هنوز فعال نشده است.' });
+      return;
+    }
+
     const db = getDb();
-    const orderId = String(req.body?.orderId ?? '');
+    const orderId = String(req.body?.orderId ?? '').trim();
+    const orderToken = String(req.body?.orderToken ?? '').trim();
     const outcome = req.body?.outcome === 'success' ? 'success' : 'failed';
+
+    if (!orderId || !orderToken) {
+      res.status(400).json({ error: 'شناسه سفارش و توکن تایید الزامی است.' });
+      return;
+    }
 
     const order = db.orders.find((o) => o.id === orderId);
     if (!order) {
@@ -674,8 +822,26 @@ async function startServer() {
       return;
     }
 
+    if (!order.orderToken || !safeCompareStrings(orderToken, order.orderToken)) {
+      res.status(403).json({ error: 'توکن تایید پرداخت نامعتبر است.' });
+      return;
+    }
+
+    // Strict idempotency: never settle an already paid or failed order a second time
     if (order.paymentStatus === 'paid') {
-      res.json({ order, verified: true });
+      res.json({
+        order: sanitizeOrderForClient(order),
+        verified: true,
+        message: 'این سفارش قبلاً در حالت پرداخت آزمایشی تایید و ثبت شده است.',
+      });
+      return;
+    }
+    if (order.paymentStatus === 'failed') {
+      res.json({
+        order: sanitizeOrderForClient(order),
+        verified: false,
+        message: 'این سفارش قبلاً لغو شده است.',
+      });
       return;
     }
 
@@ -688,16 +854,34 @@ async function startServer() {
       order.updatedAt = new Date().toISOString();
       await persistDbNow();
       res.json({
-        order,
+        order: sanitizeOrderForClient(order),
         verified: false,
-        message: 'پرداخت ناموفق بود یا توسط کاربر لغو شد. پیامک ثبت سفارش ارسال نگردید.',
+        message: 'پرداخت آزمایشی ناموفق بود یا توسط کاربر لغو شد. پیامک ثبت سفارش ارسال نگردید.',
       });
       return;
     }
 
-    // Successful verified payment!
+    // Re-check aggregated stock before marking paid & decrementing inventory
+    const qtyByProduct = new Map<string, number>();
+    for (const item of order.items) {
+      qtyByProduct.set(item.productId, (qtyByProduct.get(item.productId) ?? 0) + item.quantity);
+    }
+    for (const [productId, neededQty] of qtyByProduct.entries()) {
+      const prod = db.products.find((p) => p.id === productId);
+      if (!prod || prod.stock < neededQty) {
+        const title =
+          prod?.title ?? order.items.find((i) => i.productId === productId)?.productTitle ?? 'کالا';
+        res.status(409).json({
+          error: `موجودی محصول «${title}» در زمان تایید پرداخت کافی نیست.`,
+        });
+        return;
+      }
+    }
+
+    // Successful verified sandbox payment
     order.paymentStatus = 'paid';
     order.shippingStatus = 'processing';
+    order.isSandbox = true;
     order.refId = `${order.paymentGateway === 'snapppay' ? 'SP' : 'ZP'}-${crypto.randomInt(
       10000000,
       99999999
@@ -705,11 +889,11 @@ async function startServer() {
     order.trackingCode = `AVA-TRK-${crypto.randomInt(100000, 999999)}`;
     order.updatedAt = new Date().toISOString();
 
-    // Decrement stock & increment coupon usage
-    for (const item of order.items) {
-      const prod = db.products.find((p) => p.id === item.productId);
+    // Decrement stock & increment coupon usage once
+    for (const [productId, neededQty] of qtyByProduct.entries()) {
+      const prod = db.products.find((p) => p.id === productId);
       if (prod) {
-        prod.stock = Math.max(0, prod.stock - item.quantity);
+        prod.stock = Math.max(0, prod.stock - neededQty);
       }
     }
     if (order.couponCode) {
@@ -734,13 +918,14 @@ async function startServer() {
 
     await persistDbNow();
     res.json({
-      order,
+      order: sanitizeOrderForClient(order),
       verified: true,
-      message: 'پرداخت شما با موفقیت تایید شد و پیامک ثبت سفارش به شماره موبایل شما ارسال گردید.',
+      message:
+        'پرداخت آزمایشی شما با موفقیت تایید شد و پیامک ثبت سفارش به شماره موبایل شما ارسال گردید.',
     });
   });
 
-  // ---- Customer Orders ----
+  // ---- Customer Orders (match by phone ONLY if phoneVerified === true) ----
   router.get('/user/orders', requireAuth, (req: AuthedRequest, res: Response) => {
     const db = getDb();
     const user = db.users.find((u) => u.id === req.session?.sub);
@@ -748,24 +933,26 @@ async function startServer() {
       res.status(404).json({ error: 'کاربر یافت نشد.' });
       return;
     }
-    const orders = db.orders.filter(
-      (o) => o.userId === user.id || o.customerPhone === user.phone
-    );
+    const orders = db.orders
+      .filter((o) => o.userId === user.id || (user.phoneVerified === true && o.customerPhone === user.phone))
+      .map(sanitizeOrderForClient);
     res.json({ orders });
   });
 
-  // ---- Admin Auth (Protected with Brute-Force Lockout + Paasta Cloud Secret / DB Hash) ----
+  // ---- Admin Auth (Protected with Brute-Force Lockout + ADMIN_PASSCODE / DB Hash) ----
   router.get('/admin/auth-status', attachOptionalSession, (req: AuthedRequest, res: Response) => {
     const db = getDb();
     res.json({
       envConfigured: isEnvAdminConfigured(),
       claimed: Boolean(db.adminPasswordHash),
       authenticated: req.session?.role === 'admin',
+      productionClaimDisabled: isProdEnv && !isEnvAdminConfigured() && !db.adminPasswordHash,
     });
   });
 
   router.post('/admin/claim', async (req: Request, res: Response) => {
-    const rate = checkAdminRateLimit(req);
+    const adminLockKey = `admin-auth:${getClientIp(req)}`;
+    const rate = rateLimiter.checkLockout(adminLockKey);
     if (!rate.allowed) {
       res.status(429).json({
         error: `تعداد تلاش‌ها بیش از حد مجاز است. لطفاً ${rate.retryAfterSeconds} ثانیه دیگر تلاش کنید.`,
@@ -774,8 +961,16 @@ async function startServer() {
     }
 
     const db = getDb();
+    if (isProdEnv && !isEnvAdminConfigured() && !db.adminPasswordHash) {
+      res.status(403).json({
+        error:
+          'در محیط production ثبت اولیه رمز از طریق مرورگر غیرفعال است. لطفاً متغیر محیطی ADMIN_PASSCODE (حداقل ۱۰ کاراکتر) را روی سرور تنظیم کنید.',
+      });
+      return;
+    }
+
     if (isEnvAdminConfigured() || db.adminPasswordHash) {
-      recordAdminLoginFailure(req);
+      rateLimiter.recordFailure(adminLockKey, 5, LOCKOUT_15_MIN_MS);
       res.status(409).json({ error: 'رمز مدیریت قبلاً تنظیم شده است. لطفاً وارد شوید.' });
       return;
     }
@@ -784,15 +979,20 @@ async function startServer() {
       res.status(400).json({ error: 'رمز مدیریت باید حداقل ۶ کاراکتر باشد.' });
       return;
     }
-    db.adminPasswordHash = hashSecret(password);
+    db.adminPasswordHash = await hashSecret(password);
+    db.adminTokenVersion = db.adminTokenVersion || 1;
     await persistDbNow();
-    clearAdminLoginFailures(req);
-    const token = signSessionToken({ sub: 'admin-root', role: 'admin' }, 24);
+    rateLimiter.clearFailures(adminLockKey);
+    const token = signSessionToken(
+      { sub: 'admin-root', role: 'admin', ver: db.adminTokenVersion },
+      24
+    );
     res.status(201).json({ token, claimed: true });
   });
 
-  router.post('/admin/login', (req: Request, res: Response) => {
-    const rate = checkAdminRateLimit(req);
+  router.post('/admin/login', async (req: Request, res: Response) => {
+    const adminLockKey = `admin-auth:${getClientIp(req)}`;
+    const rate = rateLimiter.checkLockout(adminLockKey);
     if (!rate.allowed) {
       res.status(429).json({
         error: `به دلیل تلاش‌های ناموفق متوالی، ورود موقتاً مسدود شده است (${rate.retryAfterSeconds} ثانیه).`,
@@ -810,7 +1010,7 @@ async function startServer() {
     const envSecret = getServerAdminSecretFromEnv();
     let valid = false;
 
-    if (db.adminPasswordHash && verifySecret(password, db.adminPasswordHash)) {
+    if (db.adminPasswordHash && (await verifySecret(password, db.adminPasswordHash))) {
       valid = true;
     } else if (envSecret && safeCompareStrings(password.trim(), envSecret)) {
       valid = true;
@@ -820,13 +1020,16 @@ async function startServer() {
     }
 
     if (!valid) {
-      recordAdminLoginFailure(req);
+      rateLimiter.recordFailure(adminLockKey, 5, LOCKOUT_15_MIN_MS);
       res.status(401).json({ error: 'رمز مدیریت نادرست است.' });
       return;
     }
 
-    clearAdminLoginFailures(req);
-    const token = signSessionToken({ sub: 'admin-root', role: 'admin' }, 24);
+    rateLimiter.clearFailures(adminLockKey);
+    const token = signSessionToken(
+      { sub: 'admin-root', role: 'admin', ver: db.adminTokenVersion || 1 },
+      24
+    );
     res.json({ token });
   });
 
@@ -842,11 +1045,17 @@ async function startServer() {
         return;
       }
       const db = getDb();
-      db.adminPasswordHash = hashSecret(newPassword);
+      db.adminPasswordHash = await hashSecret(newPassword);
+      db.adminTokenVersion = (db.adminTokenVersion || 1) + 1;
       await persistDbNow();
+      const freshToken = signSessionToken(
+        { sub: 'admin-root', role: 'admin', ver: db.adminTokenVersion },
+        24
+      );
       res.json({
         ok: true,
-        message: 'رمز عبور جدید مدیریت با موفقیت رمزنگاری و در دیتابیس PostgreSQL ذخیره شد.',
+        token: freshToken,
+        message: 'رمز عبور جدید مدیریت ذخیره شد و تمام نشست‌های قبلی ادمین منقضی شدند.',
       });
     }
   );
@@ -859,7 +1068,7 @@ async function startServer() {
       products: db.products,
       categories: [...db.categories].sort((a, b) => a.order - b.order),
       reviews: db.reviews,
-      orders: db.orders,
+      orders: db.orders.map(sanitizeOrderForClient),
       users: db.users.map(sanitizeUser),
       coupons: db.coupons,
       siteConfig: db.siteConfig,
@@ -1208,8 +1417,8 @@ async function startServer() {
     await persistDbNow();
 
     res.json({
-      order,
-      orders: db.orders,
+      order: sanitizeOrderForClient(order),
+      orders: db.orders.map(sanitizeOrderForClient),
       smsLogs: db.smsLogs,
       analytics: computeSalesAnalytics(db.orders),
     });
@@ -1411,12 +1620,79 @@ async function startServer() {
 
   router.put('/admin/integrations', requireAdmin, async (req: AuthedRequest, res: Response) => {
     const db = getDb();
-    const incoming = req.body;
+    const incoming = req.body && typeof req.body === 'object' ? req.body : {};
+    const zp = incoming.zarinpal && typeof incoming.zarinpal === 'object' ? incoming.zarinpal : {};
+    const sp = incoming.snapppay && typeof incoming.snapppay === 'object' ? incoming.snapppay : {};
+    const tr = incoming.torob && typeof incoming.torob === 'object' ? incoming.torob : {};
+    const sm = incoming.sms && typeof incoming.sms === 'object' ? incoming.sms : {};
+
+    const allowedSmsProviders = new Set(['kavenegar', 'melipayamak', 'farazsms']);
+
     db.integrations = {
-      zarinpal: { ...db.integrations.zarinpal, ...(incoming.zarinpal ?? {}) },
-      snapppay: { ...db.integrations.snapppay, ...(incoming.snapppay ?? {}) },
-      torob: { ...db.integrations.torob, ...(incoming.torob ?? {}) },
-      sms: { ...db.integrations.sms, ...(incoming.sms ?? {}) },
+      zarinpal: {
+        enabled:
+          typeof zp.enabled === 'boolean' ? zp.enabled : db.integrations.zarinpal.enabled,
+        mode:
+          zp.mode === 'sandbox' || zp.mode === 'production'
+            ? zp.mode
+            : db.integrations.zarinpal.mode,
+        callbackUrl:
+          typeof zp.callbackUrl === 'string' && zp.callbackUrl.trim().length <= 300
+            ? zp.callbackUrl.trim()
+            : db.integrations.zarinpal.callbackUrl,
+      },
+      snapppay: {
+        enabled:
+          typeof sp.enabled === 'boolean' ? sp.enabled : db.integrations.snapppay.enabled,
+        mode:
+          sp.mode === 'sandbox' || sp.mode === 'production'
+            ? sp.mode
+            : db.integrations.snapppay.mode,
+        installmentCount:
+          typeof sp.installmentCount === 'number' && Number.isFinite(sp.installmentCount)
+            ? Math.max(2, Math.min(12, Math.round(sp.installmentCount)))
+            : db.integrations.snapppay.installmentCount,
+        commissionNotice:
+          typeof sp.commissionNotice === 'string' && sp.commissionNotice.trim().length <= 400
+            ? sp.commissionNotice.trim()
+            : db.integrations.snapppay.commissionNotice,
+      },
+      torob: {
+        enabled: typeof tr.enabled === 'boolean' ? tr.enabled : db.integrations.torob.enabled,
+        feedPath:
+          typeof tr.feedPath === 'string' &&
+          tr.feedPath.trim().startsWith('/') &&
+          tr.feedPath.trim().length <= 120
+            ? tr.feedPath.trim()
+            : db.integrations.torob.feedPath,
+        includeOutOfStock:
+          typeof tr.includeOutOfStock === 'boolean'
+            ? tr.includeOutOfStock
+            : db.integrations.torob.includeOutOfStock,
+      },
+      sms: {
+        enabled: typeof sm.enabled === 'boolean' ? sm.enabled : db.integrations.sms.enabled,
+        provider:
+          typeof sm.provider === 'string' && allowedSmsProviders.has(sm.provider)
+            ? (sm.provider as 'kavenegar' | 'melipayamak' | 'farazsms')
+            : db.integrations.sms.provider,
+        senderNumber:
+          typeof sm.senderNumber === 'string' && sm.senderNumber.trim().length <= 40
+            ? sm.senderNumber.trim()
+            : db.integrations.sms.senderNumber,
+        otpTemplate:
+          typeof sm.otpTemplate === 'string' && sm.otpTemplate.trim().length <= 300
+            ? sm.otpTemplate.trim()
+            : db.integrations.sms.otpTemplate,
+        orderPaidTemplate:
+          typeof sm.orderPaidTemplate === 'string' && sm.orderPaidTemplate.trim().length <= 400
+            ? sm.orderPaidTemplate.trim()
+            : db.integrations.sms.orderPaidTemplate,
+        sendOnlyOnVerifiedPayment:
+          typeof sm.sendOnlyOnVerifiedPayment === 'boolean'
+            ? sm.sendOnlyOnVerifiedPayment
+            : db.integrations.sms.sendOnlyOnVerifiedPayment,
+      },
     };
     await persistDbNow();
     const envFlags = getEnvIntegrationFlags();

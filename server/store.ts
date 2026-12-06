@@ -1,7 +1,10 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
 import pg from 'pg';
+
+const scryptAsync = promisify(crypto.scrypt);
 import type {
   CategoryItem,
   Coupon,
@@ -46,6 +49,8 @@ export interface StoreDatabase {
   integrations: IntegrationsConfig;
   smsLogs: SmsLogEntry[];
   adminPasswordHash: string | null;
+  orderSequence: number;
+  adminTokenVersion: number;
 }
 
 interface OtpRecord {
@@ -58,19 +63,34 @@ interface OtpRecord {
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'store.json');
 
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto
-        .createHash('sha256')
-        .update(
-          process.env.DATABASE_URL ||
-            process.env.DB_PASSWORD ||
-            process.env.PGPASSWORD ||
-            process.env.ADMIN_PASSCODE ||
-            'avatech-local-session-secret-key'
-        )
-        .digest('hex');
+function resolveSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured && configured.length >= 32) {
+    return configured;
+  }
+  console.warn(
+    '[AvaTech Security] SESSION_SECRET is missing or shorter than 32 characters. Generated an ephemeral random secret for this process; existing sessions will reset on restart.'
+  );
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = resolveSessionSecret();
+
+function computeInitialOrderSequence(orders: Order[], existingSeq?: number): number {
+  let maxNum = 140504 + orders.length;
+  for (const order of orders) {
+    const match = /^AVA-(\d+)$/i.exec(order.orderNumber || '');
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  const persisted =
+    typeof existingSeq === 'number' && Number.isFinite(existingSeq) ? Math.floor(existingSeq) : 0;
+  return Math.max(maxNum, persisted);
+}
 
 const otpStore = new Map<string, OtpRecord>();
 
@@ -92,18 +112,21 @@ let currentDbStatus: DatabaseStatusInfo = {
 };
 
 function createInitialDb(): StoreDatabase {
+  const defaultOrders = structuredClone(DEFAULT_ORDERS);
   return {
     products: structuredClone(DEFAULT_PRODUCTS),
     categories: structuredClone(DEFAULT_CATEGORIES),
     reviews: structuredClone(DEFAULT_REVIEWS),
     users: structuredClone(DEFAULT_USERS),
-    orders: structuredClone(DEFAULT_ORDERS),
+    orders: defaultOrders,
     coupons: structuredClone(DEFAULT_COUPONS),
     siteConfig: structuredClone(DEFAULT_SITE_CONFIG),
     storeSettings: structuredClone(DEFAULT_STORE_SETTINGS),
     integrations: structuredClone(DEFAULT_INTEGRATIONS),
     smsLogs: structuredClone(DEFAULT_SMS_LOGS),
     adminPasswordHash: null,
+    orderSequence: computeInitialOrderSequence(defaultOrders),
+    adminTokenVersion: 1,
   };
 }
 
@@ -128,6 +151,7 @@ export function getDb(): StoreDatabase {
       const raw = fs.readFileSync(DATA_FILE, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<StoreDatabase>;
       const initial = createInitialDb();
+      const loadedOrders = Array.isArray(parsed.orders) ? parsed.orders : initial.orders;
       cachedDb = {
         products: Array.isArray(parsed.products) ? parsed.products : initial.products,
         categories:
@@ -136,7 +160,7 @@ export function getDb(): StoreDatabase {
             : initial.categories,
         reviews: Array.isArray(parsed.reviews) ? parsed.reviews : initial.reviews,
         users: Array.isArray(parsed.users) ? parsed.users : initial.users,
-        orders: Array.isArray(parsed.orders) ? parsed.orders : initial.orders,
+        orders: loadedOrders,
         coupons: Array.isArray(parsed.coupons) ? parsed.coupons : initial.coupons,
         siteConfig: parsed.siteConfig
           ? {
@@ -154,6 +178,11 @@ export function getDb(): StoreDatabase {
         smsLogs: Array.isArray(parsed.smsLogs) ? parsed.smsLogs : initial.smsLogs,
         adminPasswordHash:
           typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
+        orderSequence: computeInitialOrderSequence(loadedOrders, parsed.orderSequence),
+        adminTokenVersion:
+          typeof parsed.adminTokenVersion === 'number' && parsed.adminTokenVersion >= 1
+            ? Math.floor(parsed.adminTokenVersion)
+            : 1,
       };
       return cachedDb;
     }
@@ -466,12 +495,14 @@ async function syncCacheToPostgres(pool: pg.Pool, db: StoreDatabase): Promise<vo
       );
     }
 
-    // 8. KV Config (siteConfig, storeSettings, integrations, adminPasswordHash)
+    // 8. KV Config (siteConfig, storeSettings, integrations, adminPasswordHash, counters)
     const kvEntries: [string, unknown][] = [
       ['siteConfig', db.siteConfig],
       ['storeSettings', db.storeSettings],
       ['integrations', db.integrations],
       ['adminPasswordHash', { hash: db.adminPasswordHash }],
+      ['orderSequence', { value: db.orderSequence }],
+      ['adminTokenVersion', { value: db.adminTokenVersion }],
     ];
     for (const [k, v] of kvEntries) {
       await client.query(
@@ -548,11 +579,15 @@ async function loadFromPostgres(pool: pg.Pool): Promise<boolean> {
   const loadedStoreSettings = kvMap.get('storeSettings') as Partial<StoreSettings> | undefined;
   const loadedIntegrations = kvMap.get('integrations') as Partial<IntegrationsConfig> | undefined;
   const loadedAdminHash = kvMap.get('adminPasswordHash') as { hash?: string | null } | undefined;
+  const loadedOrderSeq = kvMap.get('orderSequence') as { value?: number } | undefined;
+  const loadedAdminTokenVer = kvMap.get('adminTokenVersion') as { value?: number } | undefined;
+
+  const loadedOrders = ordRows.rows.length > 0 ? ordRows.rows.map((r) => r.data) : initial.orders;
 
   cachedDb = {
     products: prodRows.rows.length > 0 ? prodRows.rows.map((r) => r.data) : initial.products,
     categories: catRows.rows.length > 0 ? catRows.rows.map((r) => r.data) : initial.categories,
-    orders: ordRows.rows.length > 0 ? ordRows.rows.map((r) => r.data) : initial.orders,
+    orders: loadedOrders,
     users: usrRows.rows.length > 0 ? usrRows.rows.map((r) => r.data) : initial.users,
     reviews: revRows.rows.length > 0 ? revRows.rows.map((r) => r.data) : initial.reviews,
     coupons: cpRows.rows.length > 0 ? cpRows.rows.map((r) => r.data) : initial.coupons,
@@ -574,6 +609,14 @@ async function loadFromPostgres(pool: pg.Pool): Promise<boolean> {
       typeof loadedAdminHash?.hash === 'string'
         ? loadedAdminHash.hash
         : initial.adminPasswordHash,
+    orderSequence: computeInitialOrderSequence(
+      loadedOrders,
+      typeof loadedOrderSeq?.value === 'number' ? loadedOrderSeq.value : initial.orderSequence
+    ),
+    adminTokenVersion:
+      typeof loadedAdminTokenVer?.value === 'number' && loadedAdminTokenVer.value >= 1
+        ? Math.floor(loadedAdminTokenVer.value)
+        : initial.adminTokenVersion,
   };
 
   writeLocalJsonBackup();
@@ -777,28 +820,24 @@ export async function persistDbNow(): Promise<void> {
 
 export function getServerAdminSecretFromEnv(): string | null {
   const explicit = process.env.ADMIN_PASSCODE?.trim();
-  if (explicit) return explicit;
-  // On Paasta Cloud, DB_PASSWORD / PGPASSWORD / DATABASE_URL password is automatically injected into process.env
-  // and only visible to the project owner in Paasta Cloud console.
-  const parsed = parsePostgresConnectionSummary(process.env as Record<string, string | undefined>);
-  if (parsed.password && parsed.password.trim().length >= 6) {
-    return parsed.password.trim();
+  if (explicit && explicit.length >= 10) {
+    return explicit;
   }
   return null;
 }
 
-export function hashSecret(plain: string): string {
+export async function hashSecret(plain: string): Promise<string> {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = (await scryptAsync(plain, salt, 64)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
 }
 
-export function verifySecret(plain: string, storedHash: string): boolean {
+export async function verifySecret(plain: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
   if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(plain, salt, 64);
+  const derived = (await scryptAsync(plain, salt, 64)) as Buffer;
   const keyBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== keyBuf.length) return false;
   return crypto.timingSafeEqual(derived, keyBuf);
@@ -808,6 +847,7 @@ export interface SessionPayload {
   sub: string;
   role: 'customer' | 'admin';
   phone?: string;
+  ver?: number;
   exp: number;
 }
 
@@ -897,6 +937,18 @@ export function sanitizeUser(user: UserAccount & { passwordHash?: string }): Use
   return safe;
 }
 
+export function sanitizeOrderForClient(order: Order): Order {
+  const { orderToken: _removed, ...safe } = order;
+  return safe;
+}
+
+export function getNextOrderNumber(): string {
+  const db = getDb();
+  const base = computeInitialOrderSequence(db.orders, db.orderSequence);
+  db.orderSequence = base + 1;
+  return `AVA-${db.orderSequence}`;
+}
+
 export function isSafeMediaUrl(url: string): boolean {
   if (!url || typeof url !== 'string') return false;
   const trimmed = url.trim();
@@ -909,7 +961,7 @@ export function isSafeMediaUrl(url: string): boolean {
   }
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    return parsed.protocol === 'https:';
   } catch {
     return false;
   }

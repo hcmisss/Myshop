@@ -22,7 +22,7 @@ export type AppRoute =
   | { view: 'cart' }
   | { view: 'auth' }
   | { view: 'dashboard' }
-  | { view: 'admin' };
+  | { view: 'admin'; tab?: string };
 
 interface HeaderProps {
   route: AppRoute;

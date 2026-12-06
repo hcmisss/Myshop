@@ -152,6 +152,8 @@ export interface Order {
   smsSent: boolean;
   smsMessage?: string;
   adminNote?: string;
+  isSandbox?: boolean;
+  orderToken?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -160,6 +162,7 @@ export interface UserAccount {
   id: string;
   fullName: string;
   phone: string;
+  phoneVerified?: boolean;
   email: string;
   city: string;
   address: string;

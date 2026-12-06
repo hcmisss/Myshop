@@ -40,7 +40,11 @@ interface ProductDetailPageProps {
   user: UserAccount | null;
   publicIntegrations: PublicIntegrations;
   onAddToCart: (item: CartItem, goToCart?: boolean) => void;
-  onSubmitReview: (productId: string, rating: number, comment: string) => Promise<void>;
+  onSubmitReview: (
+    productId: string,
+    rating: number,
+    comment: string
+  ) => Promise<{ review: ProductReview; updated?: boolean } | void>;
   onNavigate: (route: AppRoute) => void;
 }
 
@@ -136,10 +140,20 @@ export function ProductDetailPage({
     }
     setReviewLoading(true);
     try {
-      await onSubmitReview(product.id, rating, comment.trim());
+      const res = await onSubmitReview(product.id, rating, comment.trim());
       setComment('');
       setRating(5);
-      setReviewSuccess('دیدگاه شما با موفقیت ثبت و در صفحه محصول منتشر شد.');
+      if (res && res.review.approved === false) {
+        setReviewSuccess(
+          res.updated
+            ? 'دیدگاه شما بروزرسانی شد و پس از تایید مدیریت نمایش داده می‌شود.'
+            : 'دیدگاه شما ثبت شد و پس از تایید مدیریت نمایش داده می‌شود.'
+        );
+      } else if (res?.updated) {
+        setReviewSuccess('دیدگاه شما با موفقیت بروزرسانی شد.');
+      } else {
+        setReviewSuccess('دیدگاه شما با موفقیت ثبت و در صفحه محصول منتشر شد.');
+      }
     } catch (err) {
       setReviewError(err instanceof Error ? err.message : 'خطا در ثبت نظر.');
     } finally {

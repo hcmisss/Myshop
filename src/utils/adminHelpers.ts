@@ -95,7 +95,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   maintenanceMode: false,
   maintenanceMessage: 'فروشگاه در حال بروزرسانی موجودی و قیمت‌هاست؛ تا دقایقی دیگر بازمی‌گردیم.',
   allowGuestCheckout: true,
-  autoApproveReviews: true,
+  autoApproveReviews: false,
 };
 
 export function slugifyCategoryId(raw: string): string {

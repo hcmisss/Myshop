@@ -14,7 +14,6 @@ import {
 } from 'lucide-react';
 import type {
   CartItem,
-  Coupon,
   Order,
   PaymentMethod,
   Product,
@@ -63,7 +62,9 @@ export function CartCheckoutPage({
 
   // Coupon state
   const [couponInput, setCouponInput] = useState('');
-  const [appliedCoupon, setAppliedCoupon] = useState<Coupon | undefined>(undefined);
+  const [appliedCoupon, setAppliedCoupon] = useState<
+    { code: string; discountAmount: number } | undefined
+  >(undefined);
   const [couponFeedback, setCouponFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
@@ -82,10 +83,12 @@ export function CartCheckoutPage({
   // Payment Gateway Simulation Modal
   const [pendingGateway, setPendingGateway] = useState<{
     order: Order;
+    orderToken: string;
     provider: 'zarinpal' | 'snapppay';
     authority: string;
     amount: number;
     mode: string;
+    isSandbox: boolean;
   } | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [completedResult, setCompletedResult] = useState<{
@@ -95,13 +98,34 @@ export function CartCheckoutPage({
   } | null>(null);
 
   const installmentCount = publicIntegrations.snappPayInstallmentCount || 4;
+  const isSandboxPaymentMode = publicIntegrations.paymentMode !== 'live';
   const totals = calculateCartTotals(
     cart,
     products,
     paymentMethod,
-    paymentMethod === 'cash' ? appliedCoupon : undefined,
+    undefined,
     installmentCount
   );
+  const effectiveCouponDiscount =
+    paymentMethod === 'cash' && appliedCoupon
+      ? Math.min(appliedCoupon.discountAmount, totals.subtotalAfterProductDiscount)
+      : 0;
+  const effectiveFinalPayable = Math.max(
+    0,
+    totals.subtotalAfterProductDiscount - effectiveCouponDiscount
+  );
+
+  const handleCartQtyChange = (key: string, delta: number) => {
+    setAppliedCoupon(undefined);
+    setCouponFeedback(null);
+    onUpdateQty(key, delta);
+  };
+
+  const handleCartRemove = (key: string) => {
+    setAppliedCoupon(undefined);
+    setCouponFeedback(null);
+    onRemoveItem(key);
+  };
 
   const handleApplyCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -113,10 +137,10 @@ export function CartCheckoutPage({
         paymentMethod,
         totals.subtotalAfterProductDiscount
       );
-      setAppliedCoupon(res.coupon);
+      setAppliedCoupon({ code: res.code, discountAmount: res.discountAmount });
       setCouponFeedback({
         type: 'ok',
-        text: `کد تخفیف ${res.coupon.code} اعمال شد (${formatToman(res.discountAmount)} کسر شد).`,
+        text: `کد تخفیف ${res.code} اعمال شد (${formatToman(res.discountAmount)} کسر شد).`,
       });
     } catch (err) {
       setAppliedCoupon(undefined);
@@ -163,10 +187,12 @@ export function CartCheckoutPage({
 
       setPendingGateway({
         order: res.order,
+        orderToken: res.orderToken,
         provider: res.gateway.provider,
         authority: res.gateway.authority,
         amount: res.gateway.amount,
         mode: res.gateway.mode,
+        isSandbox: Boolean(res.gateway.isSandbox ?? res.order.isSandbox ?? isSandboxPaymentMode),
       });
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'خطا در اتصال به درگاه پرداخت.');
@@ -179,7 +205,11 @@ export function CartCheckoutPage({
     if (!pendingGateway) return;
     setVerifying(true);
     try {
-      const res = await api.verifyPayment(pendingGateway.order.id, outcome);
+      const res = await api.verifyPayment(
+        pendingGateway.order.id,
+        pendingGateway.orderToken,
+        outcome
+      );
       setPendingGateway(null);
       setCompletedResult(res);
       if (res.verified) {
@@ -207,6 +237,11 @@ export function CartCheckoutPage({
             )}
 
             <div className="space-y-2">
+              {completedResult.order.isSandbox && (
+                <span className="inline-flex items-center px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold">
+                  پرداخت آزمایشی
+                </span>
+              )}
               <h1 className="text-2xl font-extrabold text-slate-950">
                 {completedResult.verified
                   ? 'سفارش شما با موفقیت ثبت و پرداخت شد'
@@ -372,7 +407,7 @@ export function CartCheckoutPage({
                             <button
                               type="button"
                               aria-label={`افزایش تعداد ${product.title}`}
-                              onClick={() => onUpdateQty(item.key, 1)}
+                              onClick={() => handleCartQtyChange(item.key, 1)}
                               className="p-2 text-slate-700 hover:bg-slate-50 rounded-r-xl"
                             >
                               <Plus className="h-3.5 w-3.5" />
@@ -383,7 +418,7 @@ export function CartCheckoutPage({
                             <button
                               type="button"
                               aria-label={`کاهش تعداد ${product.title}`}
-                              onClick={() => onUpdateQty(item.key, -1)}
+                              onClick={() => handleCartQtyChange(item.key, -1)}
                               className="p-2 text-slate-700 hover:bg-slate-50 rounded-l-xl"
                             >
                               <Minus className="h-3.5 w-3.5" />
@@ -392,7 +427,7 @@ export function CartCheckoutPage({
                           <button
                             type="button"
                             aria-label={`حذف ${product.title} از سبد خرید`}
-                            onClick={() => onRemoveItem(item.key)}
+                            onClick={() => handleCartRemove(item.key)}
                             className="p-2 rounded-xl text-rose-600 hover:bg-rose-50"
                           >
                             <Trash2 className="h-4 w-4" />
@@ -508,7 +543,17 @@ export function CartCheckoutPage({
 
             {/* Order Summary + Payment Gateway Selection + Coupon */}
             <div className="lg:col-span-5 liquid-glass-strong rounded-3xl p-6 sm:p-7 space-y-6 lg:sticky lg:top-24">
-              <h2 className="text-base font-bold text-slate-950">روش پرداخت و خلاصه فاکتور</h2>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h2 className="text-base font-bold text-slate-950">روش پرداخت و خلاصه فاکتور</h2>
+                {isSandboxPaymentMode && (
+                  <span
+                    data-testid="checkout-sandbox-badge"
+                    className="inline-flex items-center px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-extrabold"
+                  >
+                    پرداخت آزمایشی
+                  </span>
+                )}
+              </div>
 
               {/* Payment Gateway Toggle */}
               <div className="grid grid-cols-1 gap-3">
@@ -627,10 +672,10 @@ export function CartCheckoutPage({
                     <span className="tabular-nums">− {formatToman(totals.productDiscountTotal)}</span>
                   </div>
                 )}
-                {totals.couponDiscount > 0 && (
+                {effectiveCouponDiscount > 0 && (
                   <div className="flex justify-between text-emerald-700">
                     <span>کد تخفیف ({appliedCoupon?.code})</span>
-                    <span className="tabular-nums">− {formatToman(totals.couponDiscount)}</span>
+                    <span className="tabular-nums">− {formatToman(effectiveCouponDiscount)}</span>
                   </div>
                 )}
                 <div className="flex justify-between text-slate-600">
@@ -639,7 +684,7 @@ export function CartCheckoutPage({
                 </div>
                 <div className="flex justify-between items-center pt-3 border-t border-indigo-100 text-base font-extrabold text-slate-950">
                   <span>مبلغ قابل پرداخت</span>
-                  <span className="tabular-nums text-rose-600">{formatToman(totals.finalPayable)}</span>
+                  <span className="tabular-nums text-rose-600">{formatToman(effectiveFinalPayable)}</span>
                 </div>
               </div>
 
@@ -674,7 +719,14 @@ export function CartCheckoutPage({
           className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="liquid-glass-strong rounded-[2rem] max-w-md w-full p-7 space-y-6 bg-white">
-            <div className="space-y-1 text-center">
+            <div className="space-y-1.5 text-center">
+              {pendingGateway.isSandbox && (
+                <div className="flex justify-center">
+                  <span className="inline-flex items-center px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-extrabold">
+                    پرداخت آزمایشی
+                  </span>
+                </div>
+              )}
               <div className="text-xs font-semibold text-sky-700">
                 {pendingGateway.provider === 'snapppay'
                   ? 'درگاه اعتباری اسنپ‌پی'

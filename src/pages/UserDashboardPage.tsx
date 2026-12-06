@@ -5,7 +5,6 @@ import {
   Headphones,
   LogOut,
   MapPin,
-  Palette,
   Pencil,
   Save,
   Tag,
@@ -14,29 +13,17 @@ import {
   Wallet,
   XCircle,
 } from 'lucide-react';
-import type {
-  CategoryItem,
-  Order,
-  Product,
-  ShippingStatus,
-  SiteConfig,
-  UserAccount,
-} from '../types/store';
+import type { Order, ShippingStatus, UserAccount } from '../types/store';
 import type { AppRoute } from '../components/Header';
 import { api } from '../services/api';
 import { AmbientOrbs } from '../components/AmbientOrbs';
 import { ProductImage } from '../components/ProductImage';
-import { AppearanceStudio } from '../components/AppearanceStudio';
 import { formatToman, toPersianDigits } from '../utils/pricing';
 
 interface UserDashboardPageProps {
   user: UserAccount | null;
-  siteConfig: SiteConfig;
-  products: Product[];
-  categories?: CategoryItem[];
-  onLiveSiteConfigChange: (next: SiteConfig) => void;
-  onSaveSiteConfig: (next: SiteConfig) => Promise<void>;
-  onResetSiteConfig: () => Promise<void>;
+  brandName: string;
+  supportPhone: string;
   onUserUpdated: (user: UserAccount) => void;
   onLogout: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -70,18 +57,12 @@ const shamsiDateFormatter = new Intl.DateTimeFormat('fa-IR', {
 
 export function UserDashboardPage({
   user,
-  siteConfig,
-  products,
-  categories,
-  onLiveSiteConfigChange,
-  onSaveSiteConfig,
-  onResetSiteConfig,
+  brandName,
+  supportPhone,
   onUserUpdated,
   onLogout,
   onNavigate,
 }: UserDashboardPageProps) {
-  /* Default to Appearance Studio immediately so the user can customize everything right away from پنل کاربری */
-  const [panelTab, setPanelTab] = useState<'appearance' | 'account'>('appearance');
   const [orders, setOrders] = useState<Order[]>([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [showProfileEditor, setShowProfileEditor] = useState(false);
@@ -133,57 +114,18 @@ export function UserDashboardPage({
     <div className="relative isolate pb-14">
       <AmbientOrbs variant="hero" />
 
-      {/* Top Panel Header & Clean 2-Tab Navigation */}
+      {/* Top Panel Header */}
       <div className="liquid-mesh-stage border-b border-white/80 pt-6 pb-7">
         <div className="relative z-10 mx-auto max-w-[1320px] px-4 sm:px-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
-              <p className="text-xs font-extrabold text-indigo-700">مرکز مدیریت و شخصی‌سازی فروشگاه</p>
-              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-950">پنل کاربری {siteConfig.header.brandName}</h1>
-            </div>
-
-            {/* Clean Primary Mode Switcher */}
-            <div
-              role="tablist"
-              aria-label="بخش‌های پنل کاربری"
-              className="inline-flex items-center gap-1.5 p-1.5 rounded-2xl bg-white/80 border border-white shadow-xs backdrop-blur-xl self-start sm:self-auto"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={panelTab === 'appearance'}
-                data-testid="user-panel-appearance-tab"
-                onClick={() => setPanelTab('appearance')}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all ${
-                  panelTab === 'appearance'
-                    ? 'btn-gradient-primary shadow-sm'
-                    : 'text-slate-700 hover:bg-indigo-50/70'
-                }`}
-              >
-                <Palette className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>تنظیمات ظاهر و چیدمان سایت</span>
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                aria-selected={panelTab === 'account'}
-                data-testid="user-panel-account-tab"
-                onClick={() => setPanelTab('account')}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all ${
-                  panelTab === 'account'
-                    ? 'btn-gradient-primary shadow-sm'
-                    : 'text-slate-700 hover:bg-indigo-50/70'
-                }`}
-              >
-                <UserIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>پروفایل و سفارش‌های من</span>
-              </button>
+              <p className="text-xs font-extrabold text-indigo-700">حساب کاربری و پیگیری سفارش‌ها</p>
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-950">پنل کاربری {brandName}</h1>
             </div>
           </div>
 
-          {/* Frosted Identity Card when viewing account & signed in */}
-          {panelTab === 'account' && user && (
+          {/* Frosted Identity Card when signed in */}
+          {user && (
             <div className="liquid-glass-inner rounded-[1.85rem] p-5 sm:p-7 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5">
               <div className="flex items-center gap-4">
                 <div className="h-16 w-16 rounded-full bg-gradient-to-br from-indigo-500 via-purple-500 to-sky-400 text-white text-2xl font-extrabold flex items-center justify-center shadow-md shrink-0">
@@ -216,24 +158,8 @@ export function UserDashboardPage({
         </div>
       </div>
 
-      {/* TAB 1: FULL VISUAL APPEARANCE & LAYOUT STUDIO */}
-      {panelTab === 'appearance' && (
-        <div className="relative z-10 mx-auto max-w-[1320px] px-4 sm:px-6 pt-7">
-          <AppearanceStudio
-            siteConfig={siteConfig}
-            products={products}
-            categories={categories}
-            mode="user-panel"
-            onLiveChange={onLiveSiteConfigChange}
-            onSave={onSaveSiteConfig}
-            onReset={onResetSiteConfig}
-            onPreviewHome={() => onNavigate({ view: 'home' })}
-          />
-        </div>
-      )}
-
-      {/* TAB 2: ACCOUNT, ORDERS & PROFILE */}
-      {panelTab === 'account' && !user && (
+      {/* ACCOUNT, ORDERS & PROFILE */}
+      {!user && (
         <div className="relative z-10 mx-auto max-w-lg px-5 pt-10">
           <div className="liquid-glass-strong rounded-[2rem] p-9 text-center space-y-5">
             <div className="h-14 w-14 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto">
@@ -249,21 +175,21 @@ export function UserDashboardPage({
                 onClick={() => onNavigate({ view: 'auth' })}
                 className="btn-gradient-primary px-7 py-3 rounded-full text-sm font-bold"
               >
-                ورود یا ثبت‌نام با پیامک
+                ورود یا ثبت‌نام
               </button>
               <button
                 type="button"
-                onClick={() => setPanelTab('appearance')}
+                onClick={() => onNavigate({ view: 'products' })}
                 className="px-5 py-3 rounded-full bg-white border border-indigo-200 text-indigo-800 text-xs sm:text-sm font-bold hover:bg-indigo-50"
               >
-                بازگشت به تنظیمات ظاهر سایت
+                بازگشت به فروشگاه
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {panelTab === 'account' && user && (
+      {user && (
         <div className="relative z-10 mx-auto max-w-[1160px] px-4 sm:px-8 pt-8 space-y-8">
           {/* Collapsible Profile & Address Editor */}
           {(showProfileEditor || activeSection === 'address') && (
@@ -534,15 +460,6 @@ export function UserDashboardPage({
               <div className="space-y-1.5">
                 <button
                   type="button"
-                  onClick={() => setPanelTab('appearance')}
-                  className="w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-sm font-extrabold text-indigo-800 bg-indigo-50/80 hover:bg-indigo-100/80 transition-colors text-right"
-                >
-                  <Palette className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-                  <span>تنظیمات ظاهر و چیدمان سایت</span>
-                </button>
-
-                <button
-                  type="button"
                   onClick={() => {
                     setActiveSection('address');
                     setShowProfileEditor(true);
@@ -586,7 +503,7 @@ export function UserDashboardPage({
                 </button>
 
                 <a
-                  href={`tel:${siteConfig.supportSection.generalPhone}`}
+                  href={`tel:${supportPhone}`}
                   className="w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-sm font-bold text-slate-800 hover:bg-indigo-50/70 transition-colors text-right"
                 >
                   <Headphones className="h-4 w-4 text-purple-600 shrink-0" aria-hidden="true" />

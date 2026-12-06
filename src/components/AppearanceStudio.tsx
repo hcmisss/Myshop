@@ -67,7 +67,6 @@ export interface AppearanceStudioProps {
   siteConfig: SiteConfig;
   products: Product[];
   categories?: CategoryItem[];
-  mode: 'user-panel' | 'admin-panel';
   onLiveChange: (nextConfig: SiteConfig) => void;
   onSave: (nextConfig: SiteConfig) => Promise<void>;
   onReset: () => Promise<void>;
@@ -191,7 +190,6 @@ export function AppearanceStudio({
   siteConfig,
   products,
   categories,
-  mode,
   onLiveChange,
   onSave,
   onReset,
@@ -298,11 +296,7 @@ export function AppearanceStudio({
         appearance,
       });
       setDirty(false);
-      flashStatus(
-        mode === 'admin-panel'
-          ? 'تمام تنظیمات ظاهر و چیدمان با موفقیت روی سرور ذخیره و منتشر شد.'
-          : 'تمام تنظیمات ظاهر و چیدمان با موفقیت ذخیره و در کل سایت اعمال شد.'
-      );
+      flashStatus('تمام تنظیمات ظاهر و چیدمان با موفقیت روی سرور ذخیره و منتشر شد.');
     } catch (err) {
       flashStatus(err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات.');
     } finally {

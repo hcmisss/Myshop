@@ -4044,6 +4044,14 @@ async function startServer() {
     }
   );
   app.use("/api", router);
+  const paastaZipFile = path2.resolve(process.cwd(), "public/avatech-paasta-ready.zip");
+  app.get("/avatech-paasta-ready.zip", (_req, res) => {
+    if (fs2.existsSync(paastaZipFile)) {
+      res.download(paastaZipFile, "avatech-paasta-ready.zip");
+      return;
+    }
+    res.status(404).json({ error: "\u0641\u0627\u06CC\u0644 ZIP \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+  });
   const srcAssetsDir = path2.resolve(process.cwd(), "src/assets");
   const publicAssetsDir = path2.resolve(process.cwd(), "public/assets");
   if (fs2.existsSync(srcAssetsDir)) {
@@ -4073,9 +4081,10 @@ async function startServer() {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`AvaTech Store Server running on http://localhost:${PORT}`);
   });
-  if ((isProd || runningCompiledServer) && PORT !== 8080) {
-    const secondaryServer = app.listen(8080, "0.0.0.0", () => {
-      console.log("AvaTech Store Server also listening on port 8080 for Paasta Cloud ingress");
+  if (isProd || runningCompiledServer) {
+    const extraPort = PORT === 8080 ? 3e3 : 8080;
+    const secondaryServer = app.listen(extraPort, "0.0.0.0", () => {
+      console.log(`AvaTech Store Server also listening on port ${extraPort} for Paasta Cloud ingress`);
     });
     secondaryServer.on("error", () => {
     });

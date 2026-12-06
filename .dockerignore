@@ -4,3 +4,9 @@ server.js
 .git
 .playwright-cli
 .env
+.env*
+.data
+.aistudio
+.env*
+.data
+.aistudio

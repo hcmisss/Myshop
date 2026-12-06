@@ -11,21 +11,15 @@ import type {
   StoreSettings,
   UserAccount,
 } from './types/store';
-import { api, hasAdminToken, setUserToken, type PublicIntegrations } from './services/api';
+import { api, setUserToken, type PublicIntegrations } from './services/api';
 import { Header, type AppRoute } from './components/Header';
 import { Footer } from './components/Footer';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { AmbientOrbs } from './components/AmbientOrbs';
 import { HomePage } from './pages/HomePage';
 import {
-  DEFAULT_APPEARANCE,
   applyThemeCssVariablesToDocument,
-  clearLocalAppearanceOverride,
-  loadLocalAppearanceOverride,
-  mergeSiteConfigWithLocalOverride,
   normalizeAppearance,
-  saveLocalAppearanceOverride,
-  type LocalAppearanceOverride,
 } from './utils/appearance';
 import { DEFAULT_CATEGORIES, DEFAULT_STORE_SETTINGS } from './utils/adminHelpers';
 
@@ -59,10 +53,13 @@ function RouteFallback() {
 
 function parseRouteFromUrl(): AppRoute {
   const pathname = window.location.pathname.replace(/\/+$/, '');
-  if (pathname === '/admin') {
-    return { view: 'admin' };
-  }
   const params = new URLSearchParams(window.location.search);
+  const tab = params.get('tab') || undefined;
+  const hash = window.location.hash.replace(/^#/, '').toLowerCase();
+
+  if (pathname === '/admin') {
+    return { view: 'admin', tab };
+  }
   const view = params.get('view');
   const id = params.get('id');
   if (view === 'products') {
@@ -75,8 +72,16 @@ function parseRouteFromUrl(): AppRoute {
   if (view === 'product' && id) return { view: 'product', id };
   if (view === 'cart') return { view: 'cart' };
   if (view === 'auth') return { view: 'auth' };
-  if (view === 'dashboard') return { view: 'dashboard' };
-  if (view === 'admin') return { view: 'admin' };
+  if (view === 'dashboard') {
+    // Redirect any legacy appearance studio path in user panel to admin appearance tab
+    if (tab === 'appearance' || hash === 'appearance') {
+      const targetUrl = '/?view=admin&tab=appearance';
+      window.history.replaceState({}, '', targetUrl);
+      return { view: 'admin', tab: 'appearance' };
+    }
+    return { view: 'dashboard' };
+  }
+  if (view === 'admin') return { view: 'admin', tab };
   return { view: 'home' };
 }
 
@@ -88,6 +93,9 @@ function buildUrlFromRoute(route: AppRoute): string {
   if (route.view === 'products') {
     if (route.category) params.set('category', route.category);
     if (route.query) params.set('q', route.query);
+  }
+  if (route.view === 'admin' && route.tab) {
+    params.set('tab', route.tab);
   }
   return `/?${params.toString()}`;
 }
@@ -105,9 +113,6 @@ export default function App() {
   const [reviews, setReviews] = useState<ProductReview[]>([]);
   const [serverSiteConfig, setServerSiteConfig] = useState<SiteConfig | null>(null);
   const [storeSettings, setStoreSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
-  const [localOverride, setLocalOverride] = useState<LocalAppearanceOverride | null>(() =>
-    loadLocalAppearanceOverride()
-  );
   const [publicIntegrations, setPublicIntegrations] = useState<PublicIntegrations | null>(null);
   const [user, setUser] = useState<UserAccount | null>(null);
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -145,8 +150,11 @@ export default function App() {
 
   const effectiveSiteConfig = useMemo<SiteConfig | null>(() => {
     if (!serverSiteConfig) return null;
-    return mergeSiteConfigWithLocalOverride(serverSiteConfig, localOverride);
-  }, [serverSiteConfig, localOverride]);
+    return {
+      ...serverSiteConfig,
+      appearance: normalizeAppearance(serverSiteConfig.appearance),
+    };
+  }, [serverSiteConfig]);
 
   const effectiveAppearance = useMemo(
     () => normalizeAppearance(effectiveSiteConfig?.appearance),
@@ -165,53 +173,13 @@ export default function App() {
     }
   }, [storeSettings.seoHomeTitle]);
 
-  const handleLiveSiteConfigChange = useCallback((nextConfig: SiteConfig) => {
-    const nextOverride: LocalAppearanceOverride = {
+  /* Admin-only in-memory preview update (saving/resetting goes exclusively through api.adminUpdateSiteConfig) */
+  const handleAdminLiveSiteConfigChange = useCallback((nextConfig: SiteConfig) => {
+    setServerSiteConfig({
+      ...nextConfig,
       appearance: normalizeAppearance(nextConfig.appearance),
-      header: nextConfig.header,
-      aboutSection: {
-        title: nextConfig.aboutSection.title,
-        description: nextConfig.aboutSection.description,
-      },
-      supportPhone: nextConfig.supportSection.generalPhone,
-      footerAboutText: nextConfig.footer.aboutText,
-    };
-    setLocalOverride(nextOverride);
+    });
   }, []);
-
-  const handleSaveSiteConfigFromUserPanel = useCallback(async (nextConfig: SiteConfig) => {
-    const nextOverride: LocalAppearanceOverride = {
-      appearance: normalizeAppearance(nextConfig.appearance),
-      header: nextConfig.header,
-      aboutSection: {
-        title: nextConfig.aboutSection.title,
-        description: nextConfig.aboutSection.description,
-      },
-      supportPhone: nextConfig.supportSection.generalPhone,
-      footerAboutText: nextConfig.footer.aboutText,
-    };
-    setLocalOverride(nextOverride);
-    saveLocalAppearanceOverride(nextOverride);
-
-    if (hasAdminToken()) {
-      const res = await api.adminUpdateSiteConfig(nextConfig);
-      clearLocalAppearanceOverride();
-      setLocalOverride(null);
-      setServerSiteConfig(res.siteConfig);
-    }
-  }, []);
-
-  const handleResetSiteConfigFromUserPanel = useCallback(async () => {
-    clearLocalAppearanceOverride();
-    setLocalOverride(null);
-    if (hasAdminToken() && serverSiteConfig) {
-      const res = await api.adminUpdateSiteConfig({
-        ...serverSiteConfig,
-        appearance: structuredClone(DEFAULT_APPEARANCE),
-      });
-      setServerSiteConfig(res.siteConfig);
-    }
-  }, [serverSiteConfig]);
 
   useEffect(() => {
     const onPopState = () => setRoute(parseRouteFromUrl());
@@ -274,7 +242,12 @@ export default function App() {
 
   const handleSubmitReview = useCallback(async (productId: string, rating: number, comment: string) => {
     const res = await api.submitReview(productId, rating, comment);
-    setReviews((prev) => [res.review, ...prev]);
+    if (res.review.approved === false) {
+      setReviews((prev) => prev.filter((r) => r.id !== res.review.id));
+    } else {
+      setReviews((prev) => [res.review, ...prev.filter((r) => r.id !== res.review.id)]);
+    }
+    return res;
   }, []);
 
   const handleOrderCompleted = useCallback(
@@ -415,12 +388,8 @@ export default function App() {
                 {route.view === 'dashboard' && (
                   <UserDashboardPage
                     user={user}
-                    siteConfig={effectiveSiteConfig}
-                    products={products}
-                    categories={categories}
-                    onLiveSiteConfigChange={handleLiveSiteConfigChange}
-                    onSaveSiteConfig={handleSaveSiteConfigFromUserPanel}
-                    onResetSiteConfig={handleResetSiteConfigFromUserPanel}
+                    brandName={effectiveSiteConfig.header.brandName}
+                    supportPhone={effectiveSiteConfig.supportSection.generalPhone}
                     onUserUpdated={(u) => setUser(u)}
                     onLogout={handleLogout}
                     onNavigate={navigate}
@@ -429,11 +398,16 @@ export default function App() {
 
                 {route.view === 'admin' && (
                   <AdminPage
+                    initialTab={route.tab}
+                    onTabChange={(nextTab) => {
+                      const nextRoute: AppRoute = { view: 'admin', tab: nextTab };
+                      setRoute(nextRoute);
+                      window.history.replaceState({}, '', buildUrlFromRoute(nextRoute));
+                    }}
                     onStorefrontDataChanged={async () => {
-                      setLocalOverride(null);
                       await loadBootstrap();
                     }}
-                    onLiveSiteConfigChange={handleLiveSiteConfigChange}
+                    onLiveSiteConfigChange={handleAdminLiveSiteConfigChange}
                     onPreviewHome={() => navigate({ view: 'home' })}
                   />
                 )}

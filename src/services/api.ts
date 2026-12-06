@@ -31,6 +31,7 @@ export interface PublicIntegrations {
   smsSandboxMode: boolean;
   torobEnabled: boolean;
   torobFeedPath: string;
+  paymentMode?: 'sandbox' | 'live';
 }
 
 export interface BootstrapResponse {
@@ -114,6 +115,7 @@ function buildFallbackBootstrap(): BootstrapResponse {
       smsSandboxMode: true,
       torobEnabled: DEFAULT_INTEGRATIONS.torob.enabled,
       torobFeedPath: DEFAULT_INTEGRATIONS.torob.feedPath,
+      paymentMode: 'sandbox',
     },
     user: null,
   };
@@ -162,14 +164,14 @@ export const api = {
   getUserOrders: () => request<{ orders: Order[] }>('/api/user/orders', {}, 'user'),
 
   submitReview: (productId: string, rating: number, comment: string) =>
-    request<{ review: ProductReview }>(
+    request<{ review: ProductReview; updated?: boolean }>(
       `/api/products/${encodeURIComponent(productId)}/reviews`,
       { method: 'POST', body: JSON.stringify({ rating, comment }) },
       'user'
     ),
 
   validateCoupon: (code: string, paymentMethod: PaymentMethod, subtotal: number) =>
-    request<{ valid: boolean; coupon: Coupon; discountAmount: number }>('/api/coupons/validate', {
+    request<{ valid: boolean; code: string; discountAmount: number }>('/api/coupons/validate', {
       method: 'POST',
       body: JSON.stringify({ code, paymentMethod, subtotal }),
     }),
@@ -187,22 +189,34 @@ export const api = {
   }) =>
     request<{
       order: Order;
-      gateway: { provider: 'zarinpal' | 'snapppay'; authority: string; amount: number; mode: string };
+      orderToken: string;
+      gateway: {
+        provider: 'zarinpal' | 'snapppay';
+        authority: string;
+        amount: number;
+        mode: string;
+        isSandbox?: boolean;
+      };
     }>(
       '/api/payments/initiate',
       { method: 'POST', body: JSON.stringify(payload) },
       userToken ? 'user' : 'none'
     ),
 
-  verifyPayment: (orderId: string, outcome: 'success' | 'failed') =>
+  verifyPayment: (orderId: string, orderToken: string, outcome: 'success' | 'failed') =>
     request<{ order: Order; verified: boolean; message: string }>('/api/payments/verify', {
       method: 'POST',
-      body: JSON.stringify({ orderId, outcome }),
+      body: JSON.stringify({ orderId, orderToken, outcome }),
     }),
 
   // Admin APIs
   adminAuthStatus: () =>
-    request<{ envConfigured: boolean; claimed: boolean; authenticated: boolean }>(
+    request<{
+      envConfigured: boolean;
+      claimed: boolean;
+      authenticated: boolean;
+      productionClaimDisabled?: boolean;
+    }>(
       '/api/admin/auth-status',
       {},
       adminToken ? 'admin' : 'none'
@@ -221,7 +235,7 @@ export const api = {
     }),
 
   adminChangePassword: (newPassword: string) =>
-    request<{ ok: boolean; message: string }>(
+    request<{ ok: boolean; message: string; token?: string }>(
       '/api/admin/change-password',
       {
         method: 'POST',

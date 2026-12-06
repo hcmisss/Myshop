@@ -47,7 +47,7 @@ import {
   AdminStoreSettingsForm,
 } from '../components/AdminReviewsAndSettings';
 import { formatToman, toPersianDigits } from '../utils/pricing';
-import { DEFAULT_APPEARANCE, clearLocalAppearanceOverride } from '../utils/appearance';
+import { DEFAULT_APPEARANCE } from '../utils/appearance';
 import {
   DEFAULT_CATEGORIES,
   DEFAULT_STORE_SETTINGS,
@@ -55,15 +55,9 @@ import {
   getLowStockProducts,
 } from '../utils/adminHelpers';
 
-interface AdminPageProps {
-  onStorefrontDataChanged: () => Promise<void>;
-  onLiveSiteConfigChange?: (next: SiteConfig) => void;
-  onPreviewHome?: () => void;
-}
-
-type AdminTab =
-  | 'analytics'
+export type AdminTab =
   | 'appearance'
+  | 'analytics'
   | 'products'
   | 'categories'
   | 'orders'
@@ -72,6 +66,34 @@ type AdminTab =
   | 'coupons'
   | 'cms'
   | 'integrations';
+
+const VALID_ADMIN_TABS: ReadonlySet<AdminTab> = new Set<AdminTab>([
+  'appearance',
+  'analytics',
+  'products',
+  'categories',
+  'orders',
+  'reviews',
+  'users',
+  'coupons',
+  'cms',
+  'integrations',
+]);
+
+function resolveAdminTab(candidate?: string | null): AdminTab {
+  if (candidate && VALID_ADMIN_TABS.has(candidate as AdminTab)) {
+    return candidate as AdminTab;
+  }
+  return 'analytics';
+}
+
+interface AdminPageProps {
+  initialTab?: string;
+  onTabChange?: (tab: AdminTab) => void;
+  onStorefrontDataChanged: () => Promise<void>;
+  onLiveSiteConfigChange?: (next: SiteConfig) => void;
+  onPreviewHome?: () => void;
+}
 
 const PRESET_STUDIO_IMAGES = [
   { label: 'هدفون پرچمدار تیتانیوم', url: '/src/assets/images/hero_flagship_headphones_1795892181706.jpg' },
@@ -89,6 +111,8 @@ const PRESET_STUDIO_IMAGES = [
 ];
 
 export function AdminPage({
+  initialTab,
+  onTabChange,
   onStorefrontDataChanged,
   onLiveSiteConfigChange,
   onPreviewHome,
@@ -97,14 +121,26 @@ export function AdminPage({
     envConfigured: boolean;
     claimed: boolean;
     authenticated: boolean;
+    productionClaimDisabled?: boolean;
   } | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
-  const [tab, setTab] = useState<AdminTab>('analytics');
+  const [tab, setTab] = useState<AdminTab>(() => resolveAdminTab(initialTab));
   const [loadingDash, setLoadingDash] = useState(false);
   const [toast, setToast] = useState('');
+
+  useEffect(() => {
+    if (initialTab && VALID_ADMIN_TABS.has(initialTab as AdminTab)) {
+      setTab(initialTab as AdminTab);
+    }
+  }, [initialTab]);
+
+  const handleSelectTab = (nextTab: AdminTab) => {
+    setTab(nextTab);
+    onTabChange?.(nextTab);
+  };
 
   // Dashboard Data
   const [products, setProducts] = useState<Product[]>([]);
@@ -187,7 +223,11 @@ export function AdminPage({
     setAuthError('');
     setAuthLoading(true);
     try {
-      const isFirstRunSetup = authStatus && !authStatus.envConfigured && !authStatus.claimed;
+      const isFirstRunSetup =
+        authStatus &&
+        !authStatus.envConfigured &&
+        !authStatus.claimed &&
+        !authStatus.productionClaimDisabled;
       const res = isFirstRunSetup
         ? await api.adminClaim(passwordInput)
         : await api.adminLogin(passwordInput);
@@ -196,6 +236,9 @@ export function AdminPage({
         prev ? { ...prev, claimed: true, authenticated: true } : { envConfigured: false, claimed: true, authenticated: true }
       );
       setPasswordInput('');
+      if (initialTab && VALID_ADMIN_TABS.has(initialTab as AdminTab)) {
+        setTab(initialTab as AdminTab);
+      }
       await loadDashboard();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'احراز هویت ناموفق بود.');
@@ -409,6 +452,9 @@ export function AdminPage({
     setAdminPassMsg('');
     try {
       const res = await api.adminChangePassword(newAdminPassword);
+      if (res.token) {
+        setAdminToken(res.token);
+      }
       setNewAdminPassword('');
       setAdminPassMsg(res.message);
       flash(res.message);
@@ -424,7 +470,11 @@ export function AdminPage({
 
   // ---- Admin Auth Gate ----
   if (!authStatus?.authenticated) {
-    const isFirstRunSetup = authStatus && !authStatus.envConfigured && !authStatus.claimed;
+    const isFirstRunSetup =
+      authStatus &&
+      !authStatus.envConfigured &&
+      !authStatus.claimed &&
+      !authStatus.productionClaimDisabled;
     return (
       <div className="relative py-16">
         <AmbientOrbs variant="hero" />
@@ -491,9 +541,15 @@ export function AdminPage({
 
   const pendingReviewsCount = reviews.filter((r) => r.approved === false).length;
 
-  const tabs: { id: AdminTab; label: string; icon: React.ReactNode; badge?: number }[] = [
+  const tabs: {
+    id: AdminTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    featured?: boolean;
+  }[] = [
+    { id: 'appearance', label: 'مدیریت ظاهر صفحه', icon: <Palette className="h-4 w-4" />, featured: true },
     { id: 'analytics', label: 'داشبورد و آمار', icon: <BarChart3 className="h-4 w-4" /> },
-    { id: 'appearance', label: 'صفحه‌ساز و ظاهر سایت', icon: <Palette className="h-4 w-4" /> },
     { id: 'products', label: 'محصولات و انبار', icon: <Package className="h-4 w-4" />, badge: lowStockProducts.length || undefined },
     { id: 'categories', label: 'دسته‌بندی‌ها', icon: <FolderTree className="h-4 w-4" /> },
     { id: 'orders', label: 'مدیریت سفارش‌ها', icon: <ShoppingCart className="h-4 w-4" />, badge: orderStats.processingCount || undefined },
@@ -549,10 +605,14 @@ export function AdminPage({
               role="tab"
               aria-selected={tab === t.id}
               data-testid={`admin-tab-${t.id}`}
-              onClick={() => setTab(t.id)}
+              onClick={() => handleSelectTab(t.id)}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 ${
                 tab === t.id
-                  ? 'bg-slate-950 text-white shadow-xs'
+                  ? t.featured
+                    ? 'btn-gradient-primary shadow-sm font-extrabold'
+                    : 'bg-slate-950 text-white shadow-xs'
+                  : t.featured
+                  ? 'bg-indigo-50 text-indigo-800 border border-indigo-200/80 hover:bg-indigo-100 font-bold'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-950'
               }`}
             >
@@ -713,20 +773,18 @@ export function AdminPage({
           </div>
         )}
 
-        {/* TAB 2: VISUAL PAGE BUILDER & APPEARANCE STUDIO */}
+        {/* TAB 1: VISUAL PAGE BUILDER & APPEARANCE STUDIO */}
         {!loadingDash && tab === 'appearance' && siteConfig && (
           <AppearanceStudio
             siteConfig={siteConfig}
             products={products}
             categories={categories}
-            mode="admin-panel"
             onLiveChange={(next) => {
               setSiteConfig(next);
               onLiveSiteConfigChange?.(next);
             }}
             onSave={async (next) => {
               const res = await api.adminUpdateSiteConfig(next);
-              clearLocalAppearanceOverride();
               setSiteConfig(res.siteConfig);
               onLiveSiteConfigChange?.(res.siteConfig);
               await onStorefrontDataChanged();
@@ -738,7 +796,6 @@ export function AdminPage({
                 appearance: structuredClone(DEFAULT_APPEARANCE),
               };
               const res = await api.adminUpdateSiteConfig(resetConfig);
-              clearLocalAppearanceOverride();
               setSiteConfig(res.siteConfig);
               onLiveSiteConfigChange?.(res.siteConfig);
               await onStorefrontDataChanged();

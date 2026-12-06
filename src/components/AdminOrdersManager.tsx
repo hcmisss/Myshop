@@ -239,6 +239,11 @@ export function AdminOrdersManager({
                         <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 text-[10px] font-bold">
                           {order.paymentMethod === 'snapppay' ? 'اقساطی اسنپ‌پی' : 'نقدی زرین‌پال'}
                         </span>
+                        {order.isSandbox && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold">
+                            تستی
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
                         <span className="font-bold text-slate-900">{order.customerName}</span>
@@ -555,9 +560,16 @@ export function AdminOrdersManager({
           <div className="bg-white rounded-[28px] max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 pb-4">
               <div>
-                <h3 className="text-lg font-black text-slate-950">
-                  فاکتور رسمی فروش — {brandName}
-                </h3>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-lg font-black text-slate-950">
+                    فاکتور رسمی فروش — {brandName}
+                  </h3>
+                  {invoiceOrder.isSandbox && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-extrabold">
+                      تستی
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500 mt-0.5">
                   شماره سفارش: <span dir="ltr" className="font-mono font-bold text-slate-900">{invoiceOrder.orderNumber}</span> • تاریخ:{' '}
                   {new Date(invoiceOrder.createdAt).toLocaleDateString('fa-IR')}
