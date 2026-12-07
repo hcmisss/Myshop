@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { startTransition, useMemo, useState, type ChangeEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -51,7 +51,7 @@ import {
   reorderHomeSections,
   type ThemePresetItem,
 } from '../utils/appearance';
-import { DEFAULT_CATEGORIES } from '../utils/adminHelpers';
+import { DEFAULT_CATEGORIES, compressImageFileToDataUrl } from '../utils/adminHelpers';
 import { toPersianDigits } from '../utils/pricing';
 import { CustomBlockEditor } from './CustomBlockEditor';
 
@@ -230,15 +230,20 @@ export function AppearanceStudio({
   const updateAppearance = (updater: (prev: AppearanceConfig) => AppearanceConfig) => {
     const nextAppearance = normalizeAppearance(updater(appearance));
     setDirty(true);
-    onLiveChange({
-      ...siteConfig,
-      appearance: nextAppearance,
+    startTransition(() => {
+      onLiveChange({
+        ...siteConfig,
+        appearance: nextAppearance,
+      });
     });
   };
 
   const updateSiteRoot = (updater: (prev: SiteConfig) => SiteConfig) => {
     setDirty(true);
-    onLiveChange(updater(siteConfig));
+    const nextRoot = updater(siteConfig);
+    startTransition(() => {
+      onLiveChange(nextRoot);
+    });
   };
 
   const handleApplyPreset = (preset: ThemePresetItem) => {
@@ -263,29 +268,28 @@ export function AppearanceStudio({
     flashStatus(`تم «${preset.name}» روی سایت اعمال شد.`);
   };
 
-  const handleImageFileUpload = (
+  const handleImageFileUpload = async (
     e: ChangeEvent<HTMLInputElement>,
     onUrlReady: (dataUrl: string) => void
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
       flashStatus('لطفاً فقط تصویر با فرمت PNG، JPG یا WebP انتخاب کنید.');
       return;
     }
-    if (file.size > 2.2 * 1024 * 1024) {
-      flashStatus('حجم تصویر باید کمتر از ۲ مگابایت باشد.');
+    if (file.size > 8 * 1024 * 1024) {
+      flashStatus('حجم فایل انتخاب‌شده باید کمتر از ۸ مگابایت باشد.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onUrlReady(reader.result);
-        flashStatus('تصویر جدید با موفقیت بارگذاری شد.');
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+    try {
+      const compressedDataUrl = await compressImageFileToDataUrl(file, 1600, 0.8);
+      onUrlReady(compressedDataUrl);
+      flashStatus('تصویر بهینه‌سازی و با موفقیت بارگذاری شد.');
+    } catch (err) {
+      flashStatus(err instanceof Error ? err.message : 'خطا در بهینه‌سازی تصویر.');
+    }
   };
 
   const handleSaveClick = async () => {

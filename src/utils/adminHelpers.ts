@@ -361,4 +361,139 @@ export function parsePostgresConnectionSummary(
   };
 }
 
+export async function compressImageFileToDataUrl(
+  file: File,
+  maxDimension = 1600,
+  initialQuality = 0.8
+): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('فایل انتخاب‌شده باید یک تصویر معتبر باشد.');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('خطا در خواندن فایل تصویر.'));
+      el.src = objectUrl;
+    });
+
+    let width = img.naturalWidth || img.width || 1200;
+    let height = img.naturalHeight || img.height || 1200;
+    if (width > maxDimension || height > maxDimension) {
+      if (width >= height) {
+        height = Math.max(1, Math.round((height * maxDimension) / width));
+        width = maxDimension;
+      } else {
+        width = Math.max(1, Math.round((width * maxDimension) / height));
+        height = maxDimension;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('امکان پردازش تصویر در مرورگر وجود ندارد.');
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+
+    let quality = initialQuality;
+    let dataUrl = canvas.toDataURL('image/webp', quality);
+    if (!dataUrl.startsWith('data:image/webp')) {
+      dataUrl = canvas.toDataURL('image/jpeg', quality);
+    }
+
+    // Ensure resulting Data URL stays comfortably under 400 KB (~540,000 base64 chars)
+    while (dataUrl.length > 520_000 && quality > 0.45) {
+      quality = Number((quality - 0.12).toFixed(2));
+      const candidate = canvas.toDataURL('image/webp', quality);
+      dataUrl = candidate.startsWith('data:image/webp')
+        ? candidate
+        : canvas.toDataURL('image/jpeg', quality);
+    }
+
+    if (dataUrl.length > 700_000) {
+      throw new Error('حجم تصویر پس از فشرده‌سازی بیش از حد مجاز است. لطفاً تصویر سبک‌تری انتخاب کنید.');
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export function evaluateAdminPasswordStrength(password: string): {
+  valid: boolean;
+  score: number;
+  label: string;
+  error?: string;
+} {
+  if (!password) {
+    return { valid: false, score: 0, label: 'وارد نشده' };
+  }
+  if (password.length < 12 || password.length > 128) {
+    return {
+      valid: false,
+      score: 1,
+      label: 'کوتاه (حداقل ۱۲ کاراکتر)',
+      error: 'رمز عبور مدیریت باید بین ۱۲ تا ۱۲۸ کاراکتر باشد.',
+    };
+  }
+  if (new Set(password).size <= 1 || /(.)\1{5,}/.test(password)) {
+    return {
+      valid: false,
+      score: 1,
+      label: 'تکراری و ناامن',
+      error: 'رمز عبور نباید شامل تکرار یک کاراکتر یکسان باشد.',
+    };
+  }
+  const sequentialPatterns = [
+    '012345',
+    '123456',
+    '234567',
+    '345678',
+    '456789',
+    '567890',
+    '098765',
+    '987654',
+    '876543',
+    '765432',
+    '654321',
+    '543210',
+  ];
+  if (sequentialPatterns.some((seq) => password.includes(seq))) {
+    return {
+      valid: false,
+      score: 1,
+      label: 'شامل اعداد متوالی',
+      error: 'رمز عبور نباید شامل اعداد متوالی ساده (مانند 123456) باشد.',
+    };
+  }
+  const lower = password.toLowerCase();
+  if (['admin', 'password', 'avatech', 'techflow'].some((w) => lower.includes(w))) {
+    return {
+      valid: false,
+      score: 1,
+      label: 'شامل کلمه قابل حدس',
+      error: 'رمز عبور نباید شامل کلمات قابل حدس (admin, password, avatech, techflow) باشد.',
+    };
+  }
+
+  let variety = 0;
+  if (/[a-z]/.test(password)) variety += 1;
+  if (/[A-Z]/.test(password)) variety += 1;
+  if (/\d/.test(password)) variety += 1;
+  if (/[^A-Za-z0-9]/.test(password)) variety += 1;
+
+  if (password.length >= 16 && variety >= 3) {
+    return { valid: true, score: 4, label: 'بسیار قوی و استاندارد' };
+  }
+  if (variety >= 2) {
+    return { valid: true, score: 3, label: 'قوی و قابل قبول' };
+  }
+  return { valid: true, score: 2, label: 'قابل قبول' };
+}
+
+
 

@@ -111,21 +111,61 @@ let currentDbStatus: DatabaseStatusInfo = {
   tablesCount: 8,
 };
 
+const DEMO_USER_IDS = new Set(['usr-demo-1', 'usr-demo-2']);
+const DEMO_ORDER_IDS = new Set(['ord-1001', 'ord-1002']);
+const DEMO_REVIEW_IDS = new Set(['rev-1', 'rev-2', 'rev-3', 'rev-4', 'rev-5']);
+const DEMO_COUPON_IDS = new Set(['cp-1', 'cp-2']);
+const DEMO_SMS_IDS = new Set(['sms-boot-1', 'sms-boot-2']);
+
+function isSeedDemoDataEnabled(): boolean {
+  return process.env.SEED_DEMO_DATA?.trim().toLowerCase() === 'true';
+}
+
+function isPurgeDemoDataEnabled(): boolean {
+  return process.env.PURGE_DEMO_DATA?.trim().toLowerCase() === 'true';
+}
+
+export function purgeDemoRecordsIfRequested(db: StoreDatabase): boolean {
+  if (!isPurgeDemoDataEnabled()) return false;
+  const beforeCount =
+    db.users.length +
+    db.orders.length +
+    db.reviews.length +
+    db.coupons.length +
+    db.smsLogs.length;
+
+  db.users = db.users.filter((u) => !DEMO_USER_IDS.has(u.id));
+  db.orders = db.orders.filter((o) => !DEMO_ORDER_IDS.has(o.id));
+  db.reviews = db.reviews.filter((r) => !DEMO_REVIEW_IDS.has(r.id));
+  db.coupons = db.coupons.filter((c) => !DEMO_COUPON_IDS.has(c.id));
+  db.smsLogs = db.smsLogs.filter((s) => !DEMO_SMS_IDS.has(s.id));
+  db.orderSequence = computeInitialOrderSequence(db.orders, db.orderSequence);
+
+  const afterCount =
+    db.users.length +
+    db.orders.length +
+    db.reviews.length +
+    db.coupons.length +
+    db.smsLogs.length;
+  return afterCount !== beforeCount;
+}
+
 function createInitialDb(): StoreDatabase {
-  const defaultOrders = structuredClone(DEFAULT_ORDERS);
+  const seedDemo = isSeedDemoDataEnabled();
+  const defaultOrders = seedDemo ? structuredClone(DEFAULT_ORDERS) : [];
   return {
     products: structuredClone(DEFAULT_PRODUCTS),
     categories: structuredClone(DEFAULT_CATEGORIES),
-    reviews: structuredClone(DEFAULT_REVIEWS),
-    users: structuredClone(DEFAULT_USERS),
+    reviews: seedDemo ? structuredClone(DEFAULT_REVIEWS) : [],
+    users: seedDemo ? structuredClone(DEFAULT_USERS) : [],
     orders: defaultOrders,
-    coupons: structuredClone(DEFAULT_COUPONS),
+    coupons: seedDemo ? structuredClone(DEFAULT_COUPONS) : [],
     siteConfig: structuredClone(DEFAULT_SITE_CONFIG),
     storeSettings: structuredClone(DEFAULT_STORE_SETTINGS),
     integrations: structuredClone(DEFAULT_INTEGRATIONS),
-    smsLogs: structuredClone(DEFAULT_SMS_LOGS),
+    smsLogs: seedDemo ? structuredClone(DEFAULT_SMS_LOGS) : [],
     adminPasswordHash: null,
-    orderSequence: computeInitialOrderSequence(defaultOrders),
+    orderSequence: computeInitialOrderSequence(defaultOrders, 140506),
     adminTokenVersion: 1,
   };
 }
@@ -184,6 +224,9 @@ export function getDb(): StoreDatabase {
             ? Math.floor(parsed.adminTokenVersion)
             : 1,
       };
+      if (purgeDemoRecordsIfRequested(cachedDb)) {
+        writeLocalJsonBackup();
+      }
       return cachedDb;
     }
   } catch {
@@ -582,16 +625,16 @@ async function loadFromPostgres(pool: pg.Pool): Promise<boolean> {
   const loadedOrderSeq = kvMap.get('orderSequence') as { value?: number } | undefined;
   const loadedAdminTokenVer = kvMap.get('adminTokenVersion') as { value?: number } | undefined;
 
-  const loadedOrders = ordRows.rows.length > 0 ? ordRows.rows.map((r) => r.data) : initial.orders;
+  const loadedOrders = ordRows.rows.map((r) => r.data);
 
   cachedDb = {
     products: prodRows.rows.length > 0 ? prodRows.rows.map((r) => r.data) : initial.products,
     categories: catRows.rows.length > 0 ? catRows.rows.map((r) => r.data) : initial.categories,
     orders: loadedOrders,
-    users: usrRows.rows.length > 0 ? usrRows.rows.map((r) => r.data) : initial.users,
-    reviews: revRows.rows.length > 0 ? revRows.rows.map((r) => r.data) : initial.reviews,
-    coupons: cpRows.rows.length > 0 ? cpRows.rows.map((r) => r.data) : initial.coupons,
-    smsLogs: smsRows.rows.length > 0 ? smsRows.rows.map((r) => r.data) : initial.smsLogs,
+    users: usrRows.rows.map((r) => r.data),
+    reviews: revRows.rows.map((r) => r.data),
+    coupons: cpRows.rows.map((r) => r.data),
+    smsLogs: smsRows.rows.map((r) => r.data),
     siteConfig: loadedSiteConfig
       ? {
           ...initial.siteConfig,
@@ -618,6 +661,10 @@ async function loadFromPostgres(pool: pg.Pool): Promise<boolean> {
         ? Math.floor(loadedAdminTokenVer.value)
         : initial.adminTokenVersion,
   };
+
+  if (purgeDemoRecordsIfRequested(cachedDb)) {
+    await syncCacheToPostgres(pool, cachedDb);
+  }
 
   writeLocalJsonBackup();
   return true;
@@ -771,6 +818,14 @@ export function getDatabaseStatus(): DatabaseStatusInfo {
   return currentDbStatus;
 }
 
+export function isProdDbWriteBlocked(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' &&
+    currentDbStatus.configured &&
+    !currentDbStatus.connected
+  );
+}
+
 export async function testPostgresConnection(): Promise<{
   ok: boolean;
   status: DatabaseStatusInfo;
@@ -818,12 +873,84 @@ export async function persistDbNow(): Promise<void> {
   await schedulePostgresSync();
 }
 
+let shortPasscodeWarned = false;
+
 export function getServerAdminSecretFromEnv(): string | null {
   const explicit = process.env.ADMIN_PASSCODE?.trim();
   if (explicit && explicit.length >= 10) {
+    if (explicit.length < 16 && !shortPasscodeWarned) {
+      shortPasscodeWarned = true;
+      console.warn(
+        '[AvaTech Security] ADMIN_PASSCODE is between 10 and 15 characters. Consider using 16+ characters for stronger production security.'
+      );
+    }
     return explicit;
   }
   return null;
+}
+
+export function getAdminSetupTokenFromEnv(): string | null {
+  const token = process.env.ADMIN_SETUP_TOKEN?.trim();
+  if (token && token.length >= 24) {
+    return token;
+  }
+  return null;
+}
+
+export function validateNewAdminPassword(
+  newPassword: string,
+  currentPassword?: string
+): { ok: boolean; error?: string } {
+  if (typeof newPassword !== 'string') {
+    return { ok: false, error: 'رمز عبور نامعتبر است.' };
+  }
+  if (newPassword.length < 12 || newPassword.length > 128) {
+    return {
+      ok: false,
+      error: 'رمز عبور مدیریت باید بین ۱۲ تا ۱۲۸ کاراکتر باشد.',
+    };
+  }
+  if (currentPassword && newPassword === currentPassword) {
+    return {
+      ok: false,
+      error: 'رمز عبور جدید نباید با رمز عبور فعلی یکسان باشد.',
+    };
+  }
+  if (new Set(newPassword).size <= 1 || /(.)\1{5,}/.test(newPassword)) {
+    return {
+      ok: false,
+      error: 'رمز عبور نباید شامل تکرار یک کاراکتر یکسان باشد.',
+    };
+  }
+  const sequentialPatterns = [
+    '012345',
+    '123456',
+    '234567',
+    '345678',
+    '456789',
+    '567890',
+    '098765',
+    '987654',
+    '876543',
+    '765432',
+    '654321',
+    '543210',
+  ];
+  if (sequentialPatterns.some((seq) => newPassword.includes(seq))) {
+    return {
+      ok: false,
+      error: 'رمز عبور نباید شامل اعداد متوالی ساده (مانند 123456) باشد.',
+    };
+  }
+  const lower = newPassword.toLowerCase();
+  const forbiddenWords = ['admin', 'password', 'avatech', 'techflow'];
+  if (forbiddenWords.some((word) => lower.includes(word))) {
+    return {
+      ok: false,
+      error: 'رمز عبور نباید شامل کلمات قابل حدس (admin, password, avatech, techflow) باشد.',
+    };
+  }
+  return { ok: true };
 }
 
 export async function hashSecret(plain: string): Promise<string> {
@@ -955,7 +1082,7 @@ export function isSafeMediaUrl(url: string): boolean {
   if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/')) return true;
   if (
     /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed) &&
-    trimmed.length <= 3_500_000
+    trimmed.length <= 700_000
   ) {
     return true;
   }

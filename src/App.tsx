@@ -382,7 +382,11 @@ export default function App() {
                 )}
 
                 {route.view === 'auth' && (
-                  <AuthPage onAuthSuccess={(u) => setUser(u)} onNavigate={navigate} />
+                  <AuthPage
+                    otpEnabled={Boolean(publicIntegrations.otpEnabled)}
+                    onAuthSuccess={(u) => setUser(u)}
+                    onNavigate={navigate}
+                  />
                 )}
 
                 {route.view === 'dashboard' && (

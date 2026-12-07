@@ -33,9 +33,26 @@ export function ProductImage({
     );
   }
 
+  const isStudioJpg =
+    src.startsWith('/src/assets/images/') &&
+    src.endsWith('.jpg') &&
+    !src.endsWith('-640.jpg');
+  const srcSet = isStudioJpg
+    ? `${src.slice(0, -4)}-640.jpg 640w, ${src} 1200w`
+    : undefined;
+  const sizes = isStudioJpg
+    ? eager
+      ? '(max-width: 768px) 100vw, 50vw'
+      : '(max-width: 640px) 50vw, 280px'
+    : undefined;
+
   return (
     <img
       src={src}
+      srcSet={srcSet}
+      sizes={sizes}
+      width={640}
+      height={480}
       alt={alt}
       loading={eager ? 'eager' : 'lazy'}
       decoding="async"

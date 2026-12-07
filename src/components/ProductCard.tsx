@@ -156,6 +156,7 @@ export const ProductCard = memo(function ProductCard({
           <ProductImage
             src={product.images[0] || ''}
             alt={product.title}
+            eager={index < 2}
             className={`relative z-10 h-full w-full object-cover scale-[1.15] pointer-events-none select-none ${
               unifiedShelf || cfg.effects.animationMode === 'none'
                 ? ''

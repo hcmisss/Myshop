@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -37,21 +37,33 @@ import type {
 } from '../types/store';
 import { api, setAdminToken } from '../services/api';
 import { AmbientOrbs } from '../components/AmbientOrbs';
-import { SalesCharts } from '../components/SalesCharts';
-import { AppearanceStudio } from '../components/AppearanceStudio';
-import { AdminProductStudio } from '../components/AdminProductStudio';
-import { AdminCategoryManager } from '../components/AdminCategoryManager';
-import { AdminOrdersManager } from '../components/AdminOrdersManager';
 import {
   AdminReviewsManager,
   AdminStoreSettingsForm,
 } from '../components/AdminReviewsAndSettings';
+
+const SalesCharts = lazy(() =>
+  import('../components/SalesCharts').then((m) => ({ default: m.SalesCharts }))
+);
+const AppearanceStudio = lazy(() =>
+  import('../components/AppearanceStudio').then((m) => ({ default: m.AppearanceStudio }))
+);
+const AdminProductStudio = lazy(() =>
+  import('../components/AdminProductStudio').then((m) => ({ default: m.AdminProductStudio }))
+);
+const AdminCategoryManager = lazy(() =>
+  import('../components/AdminCategoryManager').then((m) => ({ default: m.AdminCategoryManager }))
+);
+const AdminOrdersManager = lazy(() =>
+  import('../components/AdminOrdersManager').then((m) => ({ default: m.AdminOrdersManager }))
+);
 import { formatToman, toPersianDigits } from '../utils/pricing';
 import { DEFAULT_APPEARANCE } from '../utils/appearance';
 import {
   DEFAULT_CATEGORIES,
   DEFAULT_STORE_SETTINGS,
   computeOrderStats,
+  evaluateAdminPasswordStrength,
   getLowStockProducts,
 } from '../utils/adminHelpers';
 
@@ -122,8 +134,10 @@ export function AdminPage({
     claimed: boolean;
     authenticated: boolean;
     productionClaimDisabled?: boolean;
+    setupTokenRequired?: boolean;
   } | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
+  const [setupTokenInput, setSetupTokenInput] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
@@ -166,8 +180,11 @@ export function AdminPage({
   // Integration Test Feedback & Torob Preview
   const [testFeedback, setTestFeedback] = useState<Record<string, string>>({});
   const [torobPreview, setTorobPreview] = useState<string>('');
+  const [currentAdminPassword, setCurrentAdminPassword] = useState('');
   const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
   const [adminPassMsg, setAdminPassMsg] = useState('');
+  const [adminPassError, setAdminPassError] = useState('');
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -229,13 +246,16 @@ export function AdminPage({
         !authStatus.claimed &&
         !authStatus.productionClaimDisabled;
       const res = isFirstRunSetup
-        ? await api.adminClaim(passwordInput)
+        ? await api.adminClaim(passwordInput, setupTokenInput || undefined)
         : await api.adminLogin(passwordInput);
       setAdminToken(res.token);
       setAuthStatus((prev) =>
-        prev ? { ...prev, claimed: true, authenticated: true } : { envConfigured: false, claimed: true, authenticated: true }
+        prev
+          ? { ...prev, claimed: true, authenticated: true, setupTokenRequired: false }
+          : { envConfigured: false, claimed: true, authenticated: true }
       );
       setPasswordInput('');
+      setSetupTokenInput('');
       if (initialTab && VALID_ADMIN_TABS.has(initialTab as AdminTab)) {
         setTab(initialTab as AdminTab);
       }
@@ -450,16 +470,28 @@ export function AdminPage({
   const handleChangeAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminPassMsg('');
+    setAdminPassError('');
+    if (newAdminPassword !== confirmAdminPassword) {
+      setAdminPassError('رمز عبور جدید و تکرار آن با یکدیگر مطابقت ندارند.');
+      return;
+    }
+    const strength = evaluateAdminPasswordStrength(newAdminPassword);
+    if (!strength.valid) {
+      setAdminPassError(strength.error || 'رمز عبور جدید شرایط امنیتی لازم را ندارد.');
+      return;
+    }
     try {
-      const res = await api.adminChangePassword(newAdminPassword);
+      const res = await api.adminChangePassword(currentAdminPassword, newAdminPassword);
       if (res.token) {
         setAdminToken(res.token);
       }
+      setCurrentAdminPassword('');
       setNewAdminPassword('');
+      setConfirmAdminPassword('');
       setAdminPassMsg(res.message);
       flash(res.message);
     } catch (err) {
-      setAdminPassMsg(err instanceof Error ? err.message : 'خطا در تغییر رمز مدیریت.');
+      setAdminPassError(err instanceof Error ? err.message : 'خطا در تغییر رمز مدیریت.');
     }
   };
 
@@ -475,6 +507,9 @@ export function AdminPage({
       !authStatus.envConfigured &&
       !authStatus.claimed &&
       !authStatus.productionClaimDisabled;
+    const claimStrength = isFirstRunSetup
+      ? evaluateAdminPasswordStrength(passwordInput)
+      : null;
     return (
       <div className="relative py-16">
         <AmbientOrbs variant="hero" />
@@ -492,7 +527,7 @@ export function AdminPage({
               </h1>
               <p className="text-xs text-slate-600 leading-6">
                 {isFirstRunSetup
-                  ? 'برای اولین ورود، یک رمز عبور اختصاصی (حداقل ۶ کاراکتر) جهت محافظت از پنل مدیریت تعریف کنید. این رمز به صورت امن در سرور هش و ذخیره می‌شود.'
+                  ? 'برای اولین ورود، یک رمز عبور قوی (حداقل ۱۲ کاراکتر) جهت محافظت از پنل مدیریت تعریف کنید. این رمز به صورت امن (Scrypt) در دیتابیس ذخیره می‌شود.'
                   : 'رمز عبور مدیریت فروشگاه را وارد کنید تا به محصولات، سفارش‌ها، نمودار فروش و تنظیمات API دسترسی پیدا کنید.'}
               </p>
             </div>
@@ -506,20 +541,49 @@ export function AdminPage({
               </p>
             )}
 
+            {isFirstRunSetup && authStatus?.setupTokenRequired && (
+              <div className="space-y-1.5">
+                <label htmlFor="admin-setup-token" className="block text-xs font-semibold text-slate-700">
+                  توکن راه‌اندازی اولیه (ADMIN_SETUP_TOKEN)
+                </label>
+                <input
+                  id="admin-setup-token"
+                  type="password"
+                  required
+                  minLength={24}
+                  value={setupTokenInput}
+                  onChange={(e) => setSetupTokenInput(e.target.value)}
+                  placeholder="توکن ۲۴+ کاراکتری تنظیم‌شده روی سرور"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <label htmlFor="admin-pass" className="block text-xs font-semibold text-slate-700">
-                {isFirstRunSetup ? 'تعریف رمز عبور مدیریت (حداقل ۶ کاراکتر)' : 'رمز عبور مدیریت'}
+                {isFirstRunSetup ? 'تعریف رمز عبور مدیریت (۱۲ تا ۱۲۸ کاراکتر)' : 'رمز عبور مدیریت'}
               </label>
               <input
                 id="admin-pass"
                 type="password"
                 required
-                minLength={6}
+                minLength={isFirstRunSetup ? 12 : 6}
+                maxLength={128}
                 value={passwordInput}
                 onChange={(e) => setPasswordInput(e.target.value)}
                 placeholder="••••••••"
                 className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
+              {isFirstRunSetup && passwordInput.length > 0 && claimStrength && (
+                <p
+                  className={`text-[11px] font-semibold ${
+                    claimStrength.valid ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  قدرت رمز: {claimStrength.label}
+                  {claimStrength.error ? ` — ${claimStrength.error}` : ''}
+                </p>
+              )}
             </div>
 
             <button
@@ -769,10 +833,19 @@ export function AdminPage({
               </div>
             </div>
 
-            <SalesCharts analytics={analytics} />
+            <Suspense fallback={<div className="py-8 text-center text-xs text-slate-400">در حال بارگذاری نمودارها...</div>}>
+              <SalesCharts analytics={analytics} />
+            </Suspense>
           </div>
         )}
 
+        <Suspense
+          fallback={
+            <div className="text-center py-12 text-sm text-slate-500">
+              در حال آماده‌سازی بخش مدیریت...
+            </div>
+          }
+        >
         {/* TAB 1: VISUAL PAGE BUILDER & APPEARANCE STUDIO */}
         {!loadingDash && tab === 'appearance' && siteConfig && (
           <AppearanceStudio
@@ -838,6 +911,7 @@ export function AdminPage({
             onUpdateOrder={handleUpdateOrder}
           />
         )}
+        </Suspense>
 
         {/* TAB 6: CUSTOMER REVIEWS MODERATION */}
         {!loadingDash && tab === 'reviews' && (
@@ -1326,33 +1400,96 @@ export function AdminPage({
                   </div>
                   <div>
                     <h3 className="text-base font-extrabold text-slate-950">
-                      امنیت پنل مدیریت و تعیین رمز اختصاصی ادمین
+                      امنیت پنل مدیریت و تغییر رمز عبور ادمین
                     </h3>
                     <p className="text-xs text-slate-500">
-                      مجهز به قفل ضد هک (محدودیت ۵ تلاش ناموفق) و ذخیره رمزنگاری‌شده (Scrypt) در دیتابیس PostgreSQL 17
+                      نیازمند تایید رمز عبور فعلی، طول ۱۲ تا ۱۲۸ کاراکتر، ذخیره رمزنگاری‌شده (Scrypt) در PostgreSQL 17 و ابطال خودکار نشست‌های قبلی
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 transition-colors shrink-0"
+                >
+                  بروزرسانی رمز مدیریت
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700">رمز عبور فعلی</label>
                   <input
                     type="password"
-                    minLength={8}
+                    required
+                    value={currentAdminPassword}
+                    onChange={(e) => setCurrentAdminPassword(e.target.value)}
+                    placeholder="رمز فعلی مدیریت"
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700">
+                    رمز عبور جدید (۱۲ تا ۱۲۸ کاراکتر)
+                  </label>
+                  <input
+                    type="password"
+                    minLength={12}
+                    maxLength={128}
                     required
                     value={newAdminPassword}
                     onChange={(e) => setNewAdminPassword(e.target.value)}
-                    placeholder="رمز عبور جدید ادمین (حداقل ۸ کاراکتر)"
-                    className="w-64 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    placeholder="حداقل ۱۲ کاراکتر غیرتکراری"
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
                   />
-                  <button
-                    type="submit"
-                    className="px-4 py-2 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 transition-colors shrink-0"
-                  >
-                    بروزرسانی رمز مدیریت
-                  </button>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700">تکرار رمز عبور جدید</label>
+                  <input
+                    type="password"
+                    minLength={12}
+                    maxLength={128}
+                    required
+                    value={confirmAdminPassword}
+                    onChange={(e) => setConfirmAdminPassword(e.target.value)}
+                    placeholder="تکرار دقیق رمز جدید"
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
                 </div>
               </div>
+
+              {newAdminPassword.length > 0 && (() => {
+                const st = evaluateAdminPasswordStrength(newAdminPassword);
+                return (
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+                    <span className={st.valid ? 'text-emerald-700' : 'text-amber-700'}>
+                      قدرت رمز جدید: {st.label}
+                      {st.error ? ` — ${st.error}` : ''}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {[1, 2, 3, 4].map((lvl) => (
+                        <span
+                          key={lvl}
+                          className={`h-1.5 w-6 rounded-full ${
+                            st.score >= lvl
+                              ? st.valid
+                                ? 'bg-emerald-500'
+                                : 'bg-amber-500'
+                              : 'bg-slate-200'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {adminPassError && (
+                <p className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3 font-semibold">
+                  {adminPassError}
+                </p>
+              )}
               {adminPassMsg && (
-                <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3 font-semibold">
                   {adminPassMsg}
                 </p>
               )}

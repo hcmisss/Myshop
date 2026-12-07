@@ -1232,6 +1232,8 @@ export function HomePage({ products, categories, siteConfig, onNavigate }: HomeP
                       <img
                         src={slide.imageUrl}
                         alt={slide.title}
+                        width={1200}
+                        height={640}
                         loading={isFirstReal || idx === 2 ? 'eager' : 'lazy'}
                         decoding="async"
                         fetchPriority={isFirstReal ? 'high' : 'auto'}

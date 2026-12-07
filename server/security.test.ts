@@ -1,18 +1,22 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  getAdminSetupTokenFromEnv,
   getServerAdminSecretFromEnv,
   hashSecret,
   isSafeMediaUrl,
+  purgeDemoRecordsIfRequested,
   sanitizeOrderForClient,
   signSessionToken,
+  validateNewAdminPassword,
   verifySecret,
   verifySessionToken,
+  type StoreDatabase,
 } from './store';
 import type { Order } from '../src/types/store';
 
 describe('server security helpers', () => {
-  it('rejects http:// URLs and allows https://, local asset paths, and valid base64 images', () => {
+  it('rejects http:// URLs, enforces 700KB data URL limit, and allows https:// and local assets', () => {
     assert.equal(isSafeMediaUrl('http://example.com/banner.jpg'), false);
     assert.equal(isSafeMediaUrl('javascript:alert(1)'), false);
     assert.equal(isSafeMediaUrl('data:text/html;base64,PHNjcmlwdD4='), false);
@@ -20,6 +24,9 @@ describe('server security helpers', () => {
     assert.equal(isSafeMediaUrl('/src/assets/images/demo.jpg'), true);
     assert.equal(isSafeMediaUrl('/assets/demo.png'), true);
     assert.equal(isSafeMediaUrl('data:image/png;base64,iVBORw0KGgo='), true);
+
+    const oversizedDataUrl = `data:image/jpeg;base64,${'A'.repeat(700_005)}`;
+    assert.equal(isSafeMediaUrl(oversizedDataUrl), false);
   });
 
   it('hashes and verifies secrets asynchronously with scrypt', async () => {
@@ -45,8 +52,8 @@ describe('server security helpers', () => {
       process.env.ADMIN_PASSCODE = 'short9999'; // 9 chars
       assert.equal(getServerAdminSecretFromEnv(), null);
 
-      process.env.ADMIN_PASSCODE = 'AdminPasscode#2026';
-      assert.equal(getServerAdminSecretFromEnv(), 'AdminPasscode#2026');
+      process.env.ADMIN_PASSCODE = 'Admin1224#Ok'; // 12 chars (>=10)
+      assert.equal(getServerAdminSecretFromEnv(), 'Admin1224#Ok');
     } finally {
       if (prevAdmin === undefined) delete process.env.ADMIN_PASSCODE;
       else process.env.ADMIN_PASSCODE = prevAdmin;
@@ -57,6 +64,39 @@ describe('server security helpers', () => {
       if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
       else process.env.DATABASE_URL = prevDbUrl;
     }
+  });
+
+  it('requires ADMIN_SETUP_TOKEN to be at least 24 characters', () => {
+    const prevSetup = process.env.ADMIN_SETUP_TOKEN;
+    try {
+      delete process.env.ADMIN_SETUP_TOKEN;
+      assert.equal(getAdminSetupTokenFromEnv(), null);
+
+      process.env.ADMIN_SETUP_TOKEN = 'too-short-token-123';
+      assert.equal(getAdminSetupTokenFromEnv(), null);
+
+      process.env.ADMIN_SETUP_TOKEN = 'SetupToken_2026_SecureRandom_998877';
+      assert.equal(getAdminSetupTokenFromEnv(), 'SetupToken_2026_SecureRandom_998877');
+    } finally {
+      if (prevSetup === undefined) delete process.env.ADMIN_SETUP_TOKEN;
+      else process.env.ADMIN_SETUP_TOKEN = prevSetup;
+    }
+  });
+
+  it('enforces 12-128 char admin password policy and blocks weak or unchanged passwords', () => {
+    assert.equal(validateNewAdminPassword('short123').ok, false);
+    assert.equal(validateNewAdminPassword('aaaaaaaaaaaa').ok, false);
+    assert.equal(validateNewAdminPassword('MySecret123456!').ok, false);
+    assert.equal(validateNewAdminPassword('SuperAdminPass#2026').ok, false);
+    assert.equal(validateNewAdminPassword('MyAvaTechStore#99').ok, false);
+    assert.equal(
+      validateNewAdminPassword('ValidKey#90817263', 'ValidKey#90817263').ok,
+      false
+    );
+    assert.equal(
+      validateNewAdminPassword('ValidKey#90817263', 'OldKey#10293847').ok,
+      true
+    );
   });
 
   it('signs and verifies session tokens with admin version claim', () => {
@@ -107,5 +147,46 @@ describe('server security helpers', () => {
     assert.equal('orderToken' in sanitized, false);
     assert.equal(sanitized.isSandbox, true);
     assert.equal(sanitized.orderNumber, 'AVA-140510');
+  });
+
+  it('purges only known demo records when PURGE_DEMO_DATA=true without removing real records', () => {
+    const prevPurge = process.env.PURGE_DEMO_DATA;
+    try {
+      process.env.PURGE_DEMO_DATA = 'true';
+      const mockDb = {
+        products: [],
+        categories: [],
+        reviews: [
+          { id: 'rev-1', productId: 'p1', userId: 'usr-demo-1', userName: 'دمو', rating: 5, comment: 'ok', createdAt: '' },
+          { id: 'rev-real-99', productId: 'p1', userId: 'user-real-1', userName: 'واقعی', rating: 5, comment: 'عالی', createdAt: '' },
+        ],
+        users: [
+          { id: 'usr-demo-1', fullName: 'دمو', phone: '09121112233', email: '', city: '', address: '', postalCode: '', role: 'customer', active: true, createdAt: '' },
+          { id: 'user-real-1', fullName: 'کاربر واقعی', phone: '09129998877', email: '', city: '', address: '', postalCode: '', role: 'customer', active: true, createdAt: '' },
+        ],
+        orders: [],
+        coupons: [{ id: 'cp-1', code: 'AVA10', type: 'percent', value: 10, minOrderAmount: 0, active: true, usageCount: 0, description: '' }],
+        siteConfig: {} as StoreDatabase['siteConfig'],
+        storeSettings: {} as StoreDatabase['storeSettings'],
+        integrations: {} as StoreDatabase['integrations'],
+        smsLogs: [{ id: 'sms-boot-1', phone: '09121112233', type: 'order_confirmed', mode: 'sandbox', message: '', createdAt: '' }],
+        adminPasswordHash: null,
+        orderSequence: 140512,
+        adminTokenVersion: 1,
+      } as StoreDatabase;
+
+      const changed = purgeDemoRecordsIfRequested(mockDb);
+      assert.equal(changed, true);
+      assert.equal(mockDb.users.length, 1);
+      assert.equal(mockDb.users[0].id, 'user-real-1');
+      assert.equal(mockDb.reviews.length, 1);
+      assert.equal(mockDb.reviews[0].id, 'rev-real-99');
+      assert.equal(mockDb.coupons.length, 0);
+      assert.equal(mockDb.smsLogs.length, 0);
+      assert.equal(mockDb.orderSequence, 140512);
+    } finally {
+      if (prevPurge === undefined) delete process.env.PURGE_DEMO_DATA;
+      else process.env.PURGE_DEMO_DATA = prevPurge;
+    }
   });
 });

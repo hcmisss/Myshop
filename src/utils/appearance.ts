@@ -8,7 +8,6 @@ import type {
   HomeSectionId,
   SectionSizeScale,
   SectionWidthMode,
-  SiteConfig,
   ThemeColorsConfig,
 } from '../types/store';
 

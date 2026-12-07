@@ -3,10 +3,11 @@ dist
 server.js
 .git
 .playwright-cli
-.env
 .env*
+!.env.example
 .data
 .aistudio
-.env*
-.data
-.aistudio
+paasta_deploy_dist
+*.zip
+*.log
+bun.lock

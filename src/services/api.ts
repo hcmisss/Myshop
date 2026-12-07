@@ -14,13 +14,8 @@ import type {
   StoreSettings,
   UserAccount,
 } from '../types/store';
-import {
-  DEFAULT_INTEGRATIONS,
-  DEFAULT_PRODUCTS,
-  DEFAULT_REVIEWS,
-  DEFAULT_SITE_CONFIG,
-} from '../../server/defaultData';
-import { DEFAULT_CATEGORIES, DEFAULT_STORE_SETTINGS } from '../utils/adminHelpers';
+import { isMedusaBackendEnabled } from './medusaConfig';
+import { medusaAdapter } from './medusaClient';
 
 export interface PublicIntegrations {
   zarinpalEnabled: boolean;
@@ -29,6 +24,7 @@ export interface PublicIntegrations {
   snappPayCommissionNotice: string;
   smsEnabled: boolean;
   smsSandboxMode: boolean;
+  otpEnabled?: boolean;
   torobEnabled: boolean;
   torobFeedPath: string;
   paymentMode?: 'sandbox' | 'live';
@@ -65,6 +61,9 @@ let adminToken: string | null = null;
 
 export function setUserToken(token: string | null) {
   userToken = token;
+  if (!token && isMedusaBackendEnabled()) {
+    void medusaAdapter.logout();
+  }
 }
 
 export function setAdminToken(token: string | null) {
@@ -99,35 +98,14 @@ async function request<T>(
   return data as T;
 }
 
-function buildFallbackBootstrap(): BootstrapResponse {
-  return {
-    products: DEFAULT_PRODUCTS.filter((p) => p.published !== false),
-    categories: [...DEFAULT_CATEGORIES].sort((a, b) => a.order - b.order),
-    reviews: DEFAULT_REVIEWS.filter((r) => r.approved !== false),
-    siteConfig: DEFAULT_SITE_CONFIG,
-    storeSettings: DEFAULT_STORE_SETTINGS,
-    publicIntegrations: {
-      zarinpalEnabled: DEFAULT_INTEGRATIONS.zarinpal.enabled,
-      snappPayEnabled: DEFAULT_INTEGRATIONS.snapppay.enabled,
-      snappPayInstallmentCount: DEFAULT_INTEGRATIONS.snapppay.installmentCount,
-      snappPayCommissionNotice: DEFAULT_INTEGRATIONS.snapppay.commissionNotice,
-      smsEnabled: DEFAULT_INTEGRATIONS.sms.enabled,
-      smsSandboxMode: true,
-      torobEnabled: DEFAULT_INTEGRATIONS.torob.enabled,
-      torobFeedPath: DEFAULT_INTEGRATIONS.torob.feedPath,
-      paymentMode: 'sandbox',
-    },
-    user: null,
-  };
-}
-
 export const api = {
   bootstrap: async (): Promise<BootstrapResponse> => {
-    try {
-      return await request<BootstrapResponse>('/api/bootstrap', {}, userToken ? 'user' : 'none');
-    } catch {
-      return buildFallbackBootstrap();
+    const fetchLocal = () =>
+      request<BootstrapResponse>('/api/bootstrap', {}, userToken ? 'user' : 'none');
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.bootstrap(fetchLocal);
     }
+    return fetchLocal();
   },
 
   requestOtp: (phone: string) =>
@@ -142,26 +120,43 @@ export const api = {
       body: JSON.stringify({ phone, code, fullName }),
     }),
 
-  registerPassword: (fullName: string, phone: string, password: string, email?: string) =>
-    request<{ token: string; user: UserAccount }>('/api/auth/register-password', {
+  registerPassword: (fullName: string, phone: string, password: string, email?: string) => {
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.registerCustomer(fullName, phone, password, email);
+    }
+    return request<{ token: string; user: UserAccount }>('/api/auth/register-password', {
       method: 'POST',
       body: JSON.stringify({ fullName, phone, password, email }),
-    }),
+    });
+  },
 
-  loginPassword: (phone: string, password: string) =>
-    request<{ token: string; user: UserAccount }>('/api/auth/login-password', {
+  loginPassword: (phone: string, password: string) => {
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.loginCustomer(phone, password);
+    }
+    return request<{ token: string; user: UserAccount }>('/api/auth/login-password', {
       method: 'POST',
       body: JSON.stringify({ phone, password }),
-    }),
+    });
+  },
 
-  updateProfile: (payload: Partial<UserAccount>) =>
-    request<{ user: UserAccount }>(
+  updateProfile: (payload: Partial<UserAccount>) => {
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.updateProfile(payload);
+    }
+    return request<{ user: UserAccount }>(
       '/api/auth/profile',
       { method: 'PATCH', body: JSON.stringify(payload) },
       'user'
-    ),
+    );
+  },
 
-  getUserOrders: () => request<{ orders: Order[] }>('/api/user/orders', {}, 'user'),
+  getUserOrders: () => {
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.getUserOrders();
+    }
+    return request<{ orders: Order[] }>('/api/user/orders', {}, 'user');
+  },
 
   submitReview: (productId: string, rating: number, comment: string) =>
     request<{ review: ProductReview; updated?: boolean }>(
@@ -186,8 +181,11 @@ export const api = {
     paymentMethod: PaymentMethod;
     couponCode?: string;
     shippingAddress: ShippingAddress;
-  }) =>
-    request<{
+  }) => {
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.initiateCheckout(payload);
+    }
+    return request<{
       order: Order;
       orderToken: string;
       gateway: {
@@ -201,13 +199,18 @@ export const api = {
       '/api/payments/initiate',
       { method: 'POST', body: JSON.stringify(payload) },
       userToken ? 'user' : 'none'
-    ),
+    );
+  },
 
-  verifyPayment: (orderId: string, orderToken: string, outcome: 'success' | 'failed') =>
-    request<{ order: Order; verified: boolean; message: string }>('/api/payments/verify', {
+  verifyPayment: (orderId: string, orderToken: string, outcome: 'success' | 'failed') => {
+    if (isMedusaBackendEnabled()) {
+      return medusaAdapter.completeCheckout(orderId, outcome);
+    }
+    return request<{ order: Order; verified: boolean; message: string }>('/api/payments/verify', {
       method: 'POST',
       body: JSON.stringify({ orderId, orderToken, outcome }),
-    }),
+    });
+  },
 
   // Admin APIs
   adminAuthStatus: () =>
@@ -216,16 +219,17 @@ export const api = {
       claimed: boolean;
       authenticated: boolean;
       productionClaimDisabled?: boolean;
+      setupTokenRequired?: boolean;
     }>(
       '/api/admin/auth-status',
       {},
       adminToken ? 'admin' : 'none'
     ),
 
-  adminClaim: (password: string) =>
+  adminClaim: (password: string, setupToken?: string) =>
     request<{ token: string; claimed: boolean }>('/api/admin/claim', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, setupToken }),
     }),
 
   adminLogin: (password: string) =>
@@ -234,12 +238,12 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
 
-  adminChangePassword: (newPassword: string) =>
+  adminChangePassword: (currentPassword: string, newPassword: string) =>
     request<{ ok: boolean; message: string; token?: string }>(
       '/api/admin/change-password',
       {
         method: 'POST',
-        body: JSON.stringify({ newPassword }),
+        body: JSON.stringify({ currentPassword, newPassword }),
       },
       'admin'
     ),

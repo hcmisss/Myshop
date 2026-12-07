@@ -2,7 +2,7 @@
 
 @layer base {
   :root {
-    --font-persian: "YekanBakh", "Yekan Bakh VF", "Yekan Bakh", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+    --font-persian: "Vazirmatn Variable", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
     --surface-canvas: #e5ebf6;
     --brand-blue: #3b82f6;
     --brand-indigo: #5b5be8;

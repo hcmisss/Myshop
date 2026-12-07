@@ -1,3 +1,4 @@
+import compression from 'compression';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -33,12 +34,14 @@ import { slugifyCategoryId } from './src/utils/adminHelpers';
 import {
   createOtpForPhone,
   ensureDbReady,
+  getAdminSetupTokenFromEnv,
   getDatabaseStatus,
   getDb,
   getEnvIntegrationFlags,
   getNextOrderNumber,
   getServerAdminSecretFromEnv,
   hashSecret,
+  isProdDbWriteBlocked,
   isSafeMediaUrl,
   persistDbNow,
   recordSmsDispatch,
@@ -47,6 +50,7 @@ import {
   signSessionToken,
   startBackgroundDbInit,
   testPostgresConnection,
+  validateNewAdminPassword,
   verifyOtpForPhone,
   verifySecret,
   verifySessionToken,
@@ -153,12 +157,14 @@ async function startServer() {
       frameguard: isProdEnv ? { action: 'sameorigin' } : false,
     })
   );
+  app.use(compression());
 
   // Scoped JSON payload size limits: 8mb only for /api/admin, 100kb for public routes
   const adminJsonParser = express.json({ limit: '8mb' });
   const publicJsonParser = express.json({ limit: '100kb' });
   app.use((req, res, next) => {
     if (req.path.startsWith('/api/admin')) {
+      res.setHeader('Cache-Control', 'no-store');
       adminJsonParser(req, res, next);
       return;
     }
@@ -168,8 +174,23 @@ async function startServer() {
   const router = express.Router();
 
   // Ensure PostgreSQL 17 is initialized / auto-reconnected before handling API requests
-  router.use(async (_req: Request, _res: Response, next: NextFunction) => {
+  router.use(async (req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/admin')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     await ensureDbReady();
+    if (
+      isProdDbWriteBlocked() &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      req.path !== '/admin/login' &&
+      req.path !== '/admin/integrations/test'
+    ) {
+      res.status(503).json({
+        error:
+          'اتصال به دیتابیس اصلی در حال حاضر برقرار نیست. برای جلوگیری از مغایرت داده‌ها، عملیات نوشتن موقتاً متوقف شده است.',
+      });
+      return;
+    }
     next();
   });
 
@@ -195,6 +216,8 @@ async function startServer() {
       }
     }
 
+    const otpEnabled = !isProdEnv && process.env.ALLOW_SANDBOX_OTP === 'true';
+
     res.json({
       products: db.products.filter((p) => p.published !== false),
       categories: [...db.categories].sort((a, b) => a.order - b.order),
@@ -208,6 +231,7 @@ async function startServer() {
         snappPayCommissionNotice: db.integrations.snapppay.commissionNotice,
         smsEnabled: db.integrations.sms.enabled,
         smsSandboxMode: !envFlags.sms,
+        otpEnabled,
         torobEnabled: db.integrations.torob.enabled,
         torobFeedPath: db.integrations.torob.feedPath,
         paymentMode: getPaymentMode(),
@@ -255,7 +279,7 @@ async function startServer() {
   // ---- Customer Auth (SMS OTP + Phone/Password) ----
   router.post('/auth/request-otp', (req: Request, res: Response) => {
     const envFlags = getEnvIntegrationFlags();
-    if (isProdEnv && !envFlags.sms) {
+    if (isProdEnv) {
       res.status(503).json({
         error: 'ورود با کد پیامکی در حال حاضر غیرفعال است. لطفاً از بخش ورود با رمز عبور یا ثبت‌نام استفاده کنید.',
       });
@@ -942,11 +966,17 @@ async function startServer() {
   // ---- Admin Auth (Protected with Brute-Force Lockout + ADMIN_PASSCODE / DB Hash) ----
   router.get('/admin/auth-status', attachOptionalSession, (req: AuthedRequest, res: Response) => {
     const db = getDb();
+    const envConfigured = isEnvAdminConfigured();
+    const claimed = Boolean(db.adminPasswordHash);
+    const setupTokenConfigured = Boolean(getAdminSetupTokenFromEnv());
+    const setupTokenRequired = !envConfigured && !claimed && setupTokenConfigured;
+    const productionClaimDisabled = isProdEnv && !envConfigured && !claimed && !setupTokenConfigured;
     res.json({
-      envConfigured: isEnvAdminConfigured(),
-      claimed: Boolean(db.adminPasswordHash),
+      envConfigured,
+      claimed,
       authenticated: req.session?.role === 'admin',
-      productionClaimDisabled: isProdEnv && !isEnvAdminConfigured() && !db.adminPasswordHash,
+      productionClaimDisabled,
+      setupTokenRequired,
     });
   });
 
@@ -961,24 +991,37 @@ async function startServer() {
     }
 
     const db = getDb();
-    if (isProdEnv && !isEnvAdminConfigured() && !db.adminPasswordHash) {
-      res.status(403).json({
-        error:
-          'در محیط production ثبت اولیه رمز از طریق مرورگر غیرفعال است. لطفاً متغیر محیطی ADMIN_PASSCODE (حداقل ۱۰ کاراکتر) را روی سرور تنظیم کنید.',
-      });
-      return;
-    }
-
     if (isEnvAdminConfigured() || db.adminPasswordHash) {
       rateLimiter.recordFailure(adminLockKey, 5, LOCKOUT_15_MIN_MS);
       res.status(409).json({ error: 'رمز مدیریت قبلاً تنظیم شده است. لطفاً وارد شوید.' });
       return;
     }
-    const password = String(req.body?.password ?? '');
-    if (password.length < 6) {
-      res.status(400).json({ error: 'رمز مدیریت باید حداقل ۶ کاراکتر باشد.' });
+
+    const expectedSetupToken = getAdminSetupTokenFromEnv();
+    if (isProdEnv && !expectedSetupToken) {
+      res.status(403).json({
+        error:
+          'در محیط production ثبت اولیه رمز بدون توکن غیرفعال است. متغیر ADMIN_PASSCODE (حداقل ۱۰ کاراکتر) یا ADMIN_SETUP_TOKEN (حداقل ۲۴ کاراکتر) را روی سرور تنظیم کنید.',
+      });
       return;
     }
+
+    if (expectedSetupToken) {
+      const providedToken = String(req.body?.setupToken ?? '').trim();
+      if (!providedToken || !safeCompareStrings(providedToken, expectedSetupToken)) {
+        rateLimiter.recordFailure(adminLockKey, 5, LOCKOUT_15_MIN_MS);
+        res.status(403).json({ error: 'توکن راه‌اندازی اولیه مدیریت (ADMIN_SETUP_TOKEN) نامعتبر است.' });
+        return;
+      }
+    }
+
+    const password = String(req.body?.password ?? '').trim();
+    const validation = validateNewAdminPassword(password);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
     db.adminPasswordHash = await hashSecret(password);
     db.adminTokenVersion = db.adminTokenVersion || 1;
     await persistDbNow();
@@ -1037,14 +1080,45 @@ async function startServer() {
     '/admin/change-password',
     requireAdmin,
     async (req: AuthedRequest, res: Response) => {
-      const newPassword = String(req.body?.newPassword ?? '').trim();
-      if (newPassword.length < 8) {
-        res
-          .status(400)
-          .json({ error: 'رمز عبور جدید مدیریت برای امنیت کامل باید حداقل ۸ کاراکتر باشد.' });
+      const adminLockKey = `admin-auth:${getClientIp(req)}`;
+      const rate = rateLimiter.checkLockout(adminLockKey);
+      if (!rate.allowed) {
+        res.status(429).json({
+          error: `به دلیل تلاش‌های ناموفق متوالی، تغییر رمز موقتاً مسدود شده است (${rate.retryAfterSeconds} ثانیه).`,
+        });
         return;
       }
+
+      const currentPassword = String(req.body?.currentPassword ?? '');
+      const newPassword = String(req.body?.newPassword ?? '').trim();
+
+      if (!currentPassword) {
+        res.status(400).json({ error: 'لطفاً رمز عبور فعلی مدیریت را وارد کنید.' });
+        return;
+      }
+
       const db = getDb();
+      const envSecret = getServerAdminSecretFromEnv();
+      let currentValid = false;
+      if (db.adminPasswordHash && (await verifySecret(currentPassword, db.adminPasswordHash))) {
+        currentValid = true;
+      } else if (envSecret && safeCompareStrings(currentPassword.trim(), envSecret)) {
+        currentValid = true;
+      }
+
+      if (!currentValid) {
+        rateLimiter.recordFailure(adminLockKey, 5, LOCKOUT_15_MIN_MS);
+        res.status(401).json({ error: 'رمز عبور فعلی مدیریت نادرست است.' });
+        return;
+      }
+
+      const validation = validateNewAdminPassword(newPassword, currentPassword);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+
+      rateLimiter.clearFailures(adminLockKey);
       db.adminPasswordHash = await hashSecret(newPassword);
       db.adminTokenVersion = (db.adminTokenVersion || 1) + 1;
       await persistDbNow();
@@ -1776,14 +1850,19 @@ async function startServer() {
 
   app.use('/api', router);
 
-  // Serve studio product & banner images in both dev and production (Paasta Cloud)
+  // Serve studio product & banner images with exact 30-day HTTP cache in both dev and production
   const srcAssetsDir = path.resolve(process.cwd(), 'src/assets');
   const publicAssetsDir = path.resolve(process.cwd(), 'public/assets');
+  const thirtyDayCacheOpts = {
+    setHeaders: (res: Response) => {
+      res.setHeader('Cache-Control', 'public, max-age=2592000');
+    },
+  };
   if (fs.existsSync(srcAssetsDir)) {
-    app.use('/src/assets', express.static(srcAssetsDir));
+    app.use('/src/assets', express.static(srcAssetsDir, thirtyDayCacheOpts));
   }
   if (fs.existsSync(publicAssetsDir)) {
-    app.use('/assets', express.static(publicAssetsDir));
+    app.use('/assets', express.static(publicAssetsDir, thirtyDayCacheOpts));
   }
 
   const isProd = process.env.NODE_ENV === 'production';
@@ -1792,8 +1871,26 @@ async function startServer() {
   const distIndex = path.join(distDir, 'index.html');
 
   if ((isProd || runningCompiledServer) && fs.existsSync(distIndex)) {
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        setHeaders: (res: Response) => {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        },
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res: Response, filePath: string) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(distIndex);
     });
   } else {

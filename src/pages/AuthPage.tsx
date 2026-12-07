@@ -9,10 +9,13 @@ import { toPersianDigits, validateIranianPhone } from '../utils/pricing';
 interface AuthPageProps {
   onAuthSuccess: (user: UserAccount) => void;
   onNavigate: (route: AppRoute) => void;
+  otpEnabled?: boolean;
 }
 
-export function AuthPage({ onAuthSuccess, onNavigate }: AuthPageProps) {
-  const [mode, setMode] = useState<'otp' | 'login' | 'register'>('otp');
+export function AuthPage({ onAuthSuccess, onNavigate, otpEnabled = false }: AuthPageProps) {
+  const [mode, setMode] = useState<'otp' | 'login' | 'register'>(() =>
+    otpEnabled ? 'otp' : 'login'
+  );
 
   // OTP state
   const [otpPhone, setOtpPhone] = useState('');
@@ -112,20 +115,26 @@ export function AuthPage({ onAuthSuccess, onNavigate }: AuthPageProps) {
           </div>
 
           {/* Segmented Auth Mode Tabs */}
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-indigo-50/80 border border-indigo-100/80">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('otp');
-                setError('');
-              }}
-              className={`py-2 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-1.5 ${
-                mode === 'otp' ? 'bg-white text-slate-950 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>ورود پیامکی</span>
-            </button>
+          <div
+            className={`grid ${
+              otpEnabled ? 'grid-cols-3' : 'grid-cols-2'
+            } gap-1 p-1 rounded-full bg-indigo-50/80 border border-indigo-100/80`}
+          >
+            {otpEnabled && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('otp');
+                  setError('');
+                }}
+                className={`py-2 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-1.5 ${
+                  mode === 'otp' ? 'bg-white text-slate-950 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>ورود پیامکی</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

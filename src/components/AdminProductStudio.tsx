@@ -30,6 +30,7 @@ import type {
 } from '../types/store';
 import { BANNER_GALLERY_PRESETS } from '../utils/appearance';
 import {
+  compressImageFileToDataUrl,
   filterProductsForAdmin,
   generateProductSku,
 } from '../utils/adminHelpers';
@@ -205,29 +206,28 @@ export function AdminProductStudio({
     await onUpdate(p.id, { stock: nextStock });
   };
 
-  const handleImageFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleImageFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     setUploadError('');
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
       setUploadError('فقط فرمت‌های تصویری PNG، JPG یا WebP پشتیبانی می‌شوند.');
       return;
     }
-    if (file.size > 2.2 * 1024 * 1024) {
-      setUploadError('حجم تصویر نباید بیشتر از ۲ مگابایت باشد.');
+    if (file.size > 8 * 1024 * 1024) {
+      setUploadError('حجم فایل انتخاب‌شده نباید بیشتر از ۸ مگابایت باشد.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setDraft((prev) => ({
-          ...prev,
-          images: [...(prev.images ?? []), reader.result as string],
-        }));
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+    try {
+      const compressedDataUrl = await compressImageFileToDataUrl(file, 1600, 0.8);
+      setDraft((prev) => ({
+        ...prev,
+        images: [...(prev.images ?? []), compressedDataUrl],
+      }));
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'خطا در بهینه‌سازی تصویر.');
+    }
   };
 
   const handleAddImageUrl = () => {
