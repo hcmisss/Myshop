@@ -2,7 +2,12 @@
 
 @layer base {
   :root {
-    --font-persian: "Vazirmatn Variable", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+    --font-persian: "IRANSansX", "IRANSansX VF", "Vazirmatn Variable", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+    --font-base-size: 15.75px;
+    --font-body-line-height: 1.78;
+    --font-heading-line-height: 1.42;
+    --font-feature-settings: "kern" on, "liga" on, "calt" on, "ss02" on;
+    --font-tabular-features: "kern" on, "liga" on, "ss02" on, "ss03" on, "tnum" on;
     --surface-canvas: #e5ebf6;
     --brand-blue: #3b82f6;
     --brand-indigo: #5b5be8;
@@ -20,13 +25,22 @@
 
   html {
     font-family: var(--font-persian);
-    font-feature-settings: "kern" on, "liga" on;
+    font-size: var(--font-base-size, 15.75px);
+    line-height: var(--font-body-line-height, 1.78);
+    font-feature-settings: var(--font-feature-settings);
+    -webkit-font-feature-settings: var(--font-feature-settings);
+    -moz-font-feature-settings: var(--font-feature-settings);
+    font-kerning: normal;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     scroll-behavior: smooth;
     background-color: var(--surface-canvas);
     color: #0f172a;
   }
 
   body {
+    font-family: var(--font-persian);
     overflow-x: hidden;
     background:
       radial-gradient(circle at 85% 12%, color-mix(in srgb, var(--theme-accent) 12%, transparent) 0%, transparent 48%),
@@ -34,6 +48,24 @@
       var(--surface-canvas);
     min-height: 100vh;
     transition: background-color 300ms ease;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: var(--font-persian);
+    line-height: var(--font-heading-line-height, 1.42);
+    letter-spacing: 0;
+  }
+
+  input,
+  textarea,
+  select,
+  button {
+    font-family: inherit;
   }
 
   button,
@@ -44,6 +76,15 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+  font-feature-settings: var(--font-tabular-features);
+  -webkit-font-feature-settings: var(--font-tabular-features);
+  -moz-font-feature-settings: var(--font-tabular-features);
+}
+
+.font-persian-num {
+  font-feature-settings: "ss02" on;
+  -webkit-font-feature-settings: "ss02" on;
+  -moz-font-feature-settings: "ss02" on;
 }
 
 /* Signature Pastel Sky-to-Lavender Liquid Glass Hero Stage */

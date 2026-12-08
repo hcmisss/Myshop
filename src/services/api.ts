@@ -393,4 +393,75 @@ export const api = {
 
   getTorobFeedPreview: () =>
     request<{ count: number; products: Record<string, unknown>[] }>('/api/torob/products'),
+
+  adminGetFontsStatus: () =>
+    request<{
+      families: {
+        family: 'iransansx' | 'yekanbakh';
+        cssFamilyName: string;
+        installed: boolean;
+        files: {
+          key: string;
+          family: 'iransansx' | 'yekanbakh';
+          fileName: string;
+          weight: string;
+          format: 'woff2' | 'woff' | 'truetype';
+          sizeBytes: number;
+          source: 'uploaded' | 'static';
+          updatedAt?: string;
+        }[];
+      }[];
+    }>('/api/admin/fonts/status', {}, 'admin'),
+
+  adminUploadFonts: (
+    family: 'iransansx' | 'yekanbakh',
+    files: { fileName: string; dataBase64: string; weight?: string }[]
+  ) =>
+    request<{
+      ok: boolean;
+      uploadedCount: number;
+      uploadedFiles: string[];
+      families: {
+        family: 'iransansx' | 'yekanbakh';
+        cssFamilyName: string;
+        installed: boolean;
+        files: {
+          key: string;
+          family: 'iransansx' | 'yekanbakh';
+          fileName: string;
+          weight: string;
+          format: 'woff2' | 'woff' | 'truetype';
+          sizeBytes: number;
+          source: 'uploaded' | 'static';
+          updatedAt?: string;
+        }[];
+      }[];
+    }>(
+      '/api/admin/fonts/upload',
+      {
+        method: 'POST',
+        body: JSON.stringify({ family, files }),
+      },
+      'admin'
+    ),
+
+  adminDeleteFont: (key: string) =>
+    request<{
+      ok: boolean;
+      families: {
+        family: 'iransansx' | 'yekanbakh';
+        cssFamilyName: string;
+        installed: boolean;
+        files: {
+          key: string;
+          family: 'iransansx' | 'yekanbakh';
+          fileName: string;
+          weight: string;
+          format: 'woff2' | 'woff' | 'truetype';
+          sizeBytes: number;
+          source: 'uploaded' | 'static';
+          updatedAt?: string;
+        }[];
+      }[];
+    }>(`/api/admin/fonts/${encodeURIComponent(key)}`, { method: 'DELETE' }, 'admin'),
 };

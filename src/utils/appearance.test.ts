@@ -104,5 +104,34 @@ describe('appearance customization helpers', () => {
     const safeBuiltin = removeCustomBlockSection(afterRemove, 'heroSlider');
     assert.equal(safeBuiltin.length, afterRemove.length);
   });
+
+  it('normalizes typography settings and computes IRANSansX / Yekan Bakh CSS variables', () => {
+    const defaultNormalized = normalizeAppearance({});
+    assert.equal(defaultNormalized.typography.fontFamily, 'iransansx');
+    assert.equal(defaultNormalized.typography.readabilityScale, 'balanced');
+    assert.equal(defaultNormalized.typography.persianNumerals, true);
+
+    const defaultVars = computeThemeCssVariables(defaultNormalized);
+    assert.match(defaultVars['--font-persian'], /"IRANSansX"/);
+    assert.match(defaultVars['--font-feature-settings'], /"ss02" on/);
+    assert.match(defaultVars['--font-tabular-features'], /"ss03" on/);
+
+    const yekanNormalized = normalizeAppearance({
+      typography: {
+        fontFamily: 'yekanbakh',
+        readabilityScale: 'comfortable',
+        persianNumerals: false,
+      },
+    });
+    assert.equal(yekanNormalized.typography.fontFamily, 'yekanbakh');
+    assert.equal(yekanNormalized.typography.readabilityScale, 'comfortable');
+    assert.equal(yekanNormalized.typography.persianNumerals, false);
+
+    const yekanVars = computeThemeCssVariables(yekanNormalized);
+    assert.match(yekanVars['--font-persian'], /"Yekan Bakh"/);
+    assert.equal(yekanVars['--font-base-size'], '16.5px');
+    assert.ok(!yekanVars['--font-feature-settings'].includes('"ss02"'));
+  });
 });
+
 

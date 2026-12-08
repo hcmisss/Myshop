@@ -34,6 +34,14 @@ import {
   DEFAULT_STORE_SETTINGS,
   parsePostgresConnectionSummary,
 } from '../src/utils/adminHelpers';
+import {
+  FONT_CSS_FAMILY_NAME,
+  buildCustomFontCss,
+  scanStaticFontFiles,
+  type FontFamilyStatus,
+  type ManagedFontFamily,
+  type StoredFontAsset,
+} from './fonts';
 
 const { Pool } = pg;
 
@@ -62,6 +70,43 @@ interface OtpRecord {
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'store.json');
+const FONTS_FILE = path.join(DATA_DIR, 'fonts.json');
+const PUBLIC_FONTS_DIR = path.resolve(process.cwd(), 'public/fonts');
+
+let cachedFonts: Map<string, StoredFontAsset> | null = null;
+
+function loadLocalFontsCache(): Map<string, StoredFontAsset> {
+  if (cachedFonts) return cachedFonts;
+  const map = new Map<string, StoredFontAsset>();
+  try {
+    if (fs.existsSync(FONTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(FONTS_FILE, 'utf-8')) as StoredFontAsset[];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item.key === 'string' && typeof item.dataBase64 === 'string') {
+            map.set(item.key, item);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupted local font backup
+  }
+  cachedFonts = map;
+  return map;
+}
+
+function writeLocalFontsBackup(): void {
+  if (!cachedFonts) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpFile = `${FONTS_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify([...cachedFonts.values()]), 'utf-8');
+    fs.renameSync(tmpFile, FONTS_FILE);
+  } catch (err) {
+    console.error('Failed to write local fonts backup:', err);
+  }
+}
 
 function resolveSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim();
@@ -326,6 +371,18 @@ async function ensurePostgresSchema(pool: pg.Pool): Promise<void> {
     CREATE TABLE IF NOT EXISTS avatech_kv_config (
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS avatech_fonts (
+      key TEXT PRIMARY KEY,
+      family TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      weight TEXT NOT NULL,
+      format TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INT NOT NULL DEFAULT 0,
+      data_base64 TEXT NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
@@ -664,6 +721,42 @@ async function loadFromPostgres(pool: pg.Pool): Promise<boolean> {
 
   if (purgeDemoRecordsIfRequested(cachedDb)) {
     await syncCacheToPostgres(pool, cachedDb);
+  }
+
+  // Load persisted custom webfont assets from PostgreSQL if present
+  try {
+    const fontRows = await pool.query<{
+      key: string;
+      family: ManagedFontFamily;
+      file_name: string;
+      weight: string;
+      format: StoredFontAsset['format'];
+      mime_type: string;
+      size_bytes: number;
+      data_base64: string;
+      updated_at: string;
+    }>(
+      'SELECT key, family, file_name, weight, format, mime_type, size_bytes, data_base64, updated_at FROM avatech_fonts'
+    );
+    const fontMap = loadLocalFontsCache();
+    for (const row of fontRows.rows) {
+      fontMap.set(row.key, {
+        key: row.key,
+        family: row.family,
+        fileName: row.file_name,
+        weight: row.weight,
+        format: row.format,
+        mimeType: row.mime_type,
+        sizeBytes: row.size_bytes,
+        dataBase64: row.data_base64,
+        updatedAt: String(row.updated_at),
+      });
+    }
+    if (fontRows.rows.length > 0) {
+      writeLocalFontsBackup();
+    }
+  } catch (err) {
+    console.warn('[AvaTech Fonts] Could not load custom fonts from PostgreSQL:', err);
   }
 
   writeLocalJsonBackup();
@@ -1122,3 +1215,100 @@ export function recordSmsDispatch(
   persistDb();
   return fullEntry;
 }
+
+export function getStoredFontAsset(key: string): StoredFontAsset | undefined {
+  return loadLocalFontsCache().get(key);
+}
+
+export function getCustomFontsCss(): string {
+  const uploaded = [...loadLocalFontsCache().values()];
+  const staticFiles = scanStaticFontFiles(PUBLIC_FONTS_DIR);
+  return buildCustomFontCss(uploaded, staticFiles);
+}
+
+export function getFontFamiliesStatus(): FontFamilyStatus[] {
+  const uploaded = [...loadLocalFontsCache().values()];
+  const staticFiles = scanStaticFontFiles(PUBLIC_FONTS_DIR);
+
+  return (['iransansx', 'yekanbakh'] as const).map((family) => {
+    const files = [
+      ...staticFiles
+        .filter((f) => f.family === family)
+        .map((f) => ({
+          key: `static__${family}__${f.fileName}`,
+          family: f.family,
+          fileName: f.fileName,
+          weight: f.weight,
+          format: f.format,
+          sizeBytes: f.sizeBytes,
+          source: 'static' as const,
+        })),
+      ...uploaded
+        .filter((f) => f.family === family)
+        .map((f) => ({
+          key: f.key,
+          family: f.family,
+          fileName: f.fileName,
+          weight: f.weight,
+          format: f.format,
+          sizeBytes: f.sizeBytes,
+          source: 'uploaded' as const,
+          updatedAt: f.updatedAt,
+        })),
+    ];
+
+    return {
+      family,
+      cssFamilyName: FONT_CSS_FAMILY_NAME[family],
+      installed: files.length > 0,
+      files,
+    };
+  });
+}
+
+export async function saveUploadedFontAsset(asset: StoredFontAsset): Promise<void> {
+  const map = loadLocalFontsCache();
+  map.set(asset.key, asset);
+  writeLocalFontsBackup();
+
+  await ensureDbReady();
+  if (pgPool && currentDbStatus.connected) {
+    await pgPool.query(
+      `INSERT INTO avatech_fonts (key, family, file_name, weight, format, mime_type, size_bytes, data_base64, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+       ON CONFLICT (key) DO UPDATE SET
+         family = EXCLUDED.family,
+         file_name = EXCLUDED.file_name,
+         weight = EXCLUDED.weight,
+         format = EXCLUDED.format,
+         mime_type = EXCLUDED.mime_type,
+         size_bytes = EXCLUDED.size_bytes,
+         data_base64 = EXCLUDED.data_base64,
+         updated_at = NOW()`,
+      [
+        asset.key,
+        asset.family,
+        asset.fileName,
+        asset.weight,
+        asset.format,
+        asset.mimeType,
+        asset.sizeBytes,
+        asset.dataBase64,
+      ]
+    );
+  }
+}
+
+export async function deleteUploadedFontAsset(key: string): Promise<boolean> {
+  const map = loadLocalFontsCache();
+  const existed = map.delete(key);
+  if (existed) {
+    writeLocalFontsBackup();
+  }
+  await ensureDbReady();
+  if (pgPool && currentDbStatus.connected) {
+    await pgPool.query('DELETE FROM avatech_fonts WHERE key = $1', [key]);
+  }
+  return existed;
+}
+

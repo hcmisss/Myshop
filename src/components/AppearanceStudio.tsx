@@ -54,6 +54,7 @@ import {
 import { DEFAULT_CATEGORIES, compressImageFileToDataUrl } from '../utils/adminHelpers';
 import { toPersianDigits } from '../utils/pricing';
 import { CustomBlockEditor } from './CustomBlockEditor';
+import { FontSelectorSection } from './FontSelectorSection';
 
 export type StudioTab =
   | 'layout'
@@ -94,8 +95,8 @@ const STUDIO_TABS: { id: StudioTab; label: string; shortDesc: string; icon: type
   },
   {
     id: 'colors',
-    label: 'رنگ‌بندی، تم و افکت‌ها',
-    shortDesc: 'پالت‌های آماده و انتخاب رنگ دلخواه',
+    label: 'رنگ‌بندی، تم و فونت',
+    shortDesc: 'فونت سایت، پالت‌های رنگ و افکت‌ها',
     icon: Palette,
   },
   {
@@ -1757,10 +1758,21 @@ export function AppearanceStudio({
           )}
 
           {/* ==============================================================
-              TAB 4: THEME PRESETS, CUSTOM COLORS & GLASS EFFECTS
+              TAB 4: FONT SELECTION, THEME PRESETS, CUSTOM COLORS & GLASS EFFECTS
              ============================================================== */}
           {activeTab === 'colors' && (
             <>
+              <FontSelectorSection
+                typography={appearance.typography}
+                onChange={(nextTypography) =>
+                  updateAppearance((prev) => ({
+                    ...prev,
+                    typography: nextTypography,
+                  }))
+                }
+                onNotify={flashStatus}
+              />
+
               <div className="liquid-glass rounded-[26px] p-5 space-y-4">
                 <div className="flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-indigo-600" aria-hidden="true" />

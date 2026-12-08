@@ -4,12 +4,73 @@ import type {
   CustomBannerSlot,
   CustomBlockData,
   CustomBlockType,
+  FontReadabilityScale,
   HomeSectionConfig,
   HomeSectionId,
   SectionSizeScale,
   SectionWidthMode,
+  SiteFontFamily,
   ThemeColorsConfig,
+  TypographyConfig,
 } from '../types/store';
+
+export interface SiteFontOptionMeta {
+  id: SiteFontFamily;
+  name: string;
+  englishName: string;
+  badge: string;
+  description: string;
+  cssFamilyStack: string;
+  lineHeight: string;
+  headingLineHeight: string;
+  requiresUploadHint?: boolean;
+}
+
+export const SITE_FONT_OPTIONS: SiteFontOptionMeta[] = [
+  {
+    id: 'iransansx',
+    name: 'ایران‌سنس X',
+    englishName: 'IRANSansX',
+    badge: 'پیشنهادی و فوق‌خوانا',
+    description:
+      'تایپ‌فیس مدرن، چشم‌نواز و بسیار خوانا برای فروشگاه‌های آنلاین با پشتیبانی کامل از اعداد فارسی (ss02) و قیمت‌های هم‌عرض (ss03).',
+    cssFamilyStack:
+      '"IRANSansX", "IRANSansX VF", "Vazirmatn Variable", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif',
+    lineHeight: '1.78',
+    headingLineHeight: '1.42',
+    requiresUploadHint: true,
+  },
+  {
+    id: 'yekanbakh',
+    name: 'یکان بخ',
+    englishName: 'Yekan Bakh',
+    badge: 'کلاسیک و هندسی',
+    description:
+      'فونت محبوب و مدرن فارسی با ساختار هندسی منسجم و خوانایی بالا در تیترها، کارت‌های محصول و پنل کاربری.',
+    cssFamilyStack:
+      '"Yekan Bakh", "Yekan Bakh VF", "YekanBakh", "Vazirmatn Variable", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif',
+    lineHeight: '1.76',
+    headingLineHeight: '1.4',
+    requiresUploadHint: true,
+  },
+  {
+    id: 'vazirmatn',
+    name: 'وزیرمتن',
+    englishName: 'Vazirmatn',
+    badge: 'داخلی و آماده',
+    description:
+      'فونت متن‌باز استاندارد و سبک فارسی، همیشه آماده و بدون نیاز به آپلود فایل اضافه.',
+    cssFamilyStack:
+      '"Vazirmatn Variable", "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif',
+    lineHeight: '1.75',
+    headingLineHeight: '1.42',
+    requiresUploadHint: false,
+  },
+];
+
+export function getSiteFontMeta(fontId?: SiteFontFamily): SiteFontOptionMeta {
+  return SITE_FONT_OPTIONS.find((f) => f.id === fontId) ?? SITE_FONT_OPTIONS[0];
+}
 
 export const UPLOADED_BANNER_ASSETS = {
   boombox4: '/assets/aistudio/Picsart_26-11-29_21-37-36-785_33ae0d65.jpg',
@@ -368,6 +429,11 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
     showCategoryBar: true,
     announcementBg: '#0b1f4d',
   },
+  typography: {
+    fontFamily: 'iransansx',
+    readabilityScale: 'balanced',
+    persianNumerals: true,
+  },
 };
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
@@ -662,6 +728,7 @@ export function normalizeAppearance(raw?: Partial<AppearanceConfig> | null): App
   const rawCardDisplay = raw.cardDisplay ?? ({} as Partial<AppearanceConfig['cardDisplay']>);
   const rawEffects = raw.effects ?? ({} as Partial<AppearanceConfig['effects']>);
   const rawHeaderExtras = raw.headerExtras ?? ({} as Partial<AppearanceConfig['headerExtras']>);
+  const rawTypography = raw.typography ?? ({} as Partial<TypographyConfig>);
 
   const heroSlides =
     Array.isArray(raw.heroSlides) && raw.heroSlides.length > 0
@@ -810,6 +877,18 @@ export function normalizeAppearance(raw?: Partial<AppearanceConfig> | null): App
         DEFAULT_APPEARANCE.headerExtras.announcementBg
       ),
     },
+    typography: {
+      fontFamily:
+        rawTypography.fontFamily === 'yekanbakh' || rawTypography.fontFamily === 'vazirmatn'
+          ? rawTypography.fontFamily
+          : 'iransansx',
+      readabilityScale:
+        rawTypography.readabilityScale === 'compact' ||
+        rawTypography.readabilityScale === 'comfortable'
+          ? (rawTypography.readabilityScale as FontReadabilityScale)
+          : 'balanced',
+      persianNumerals: rawTypography.persianNumerals !== false,
+    },
   };
 }
 
@@ -856,7 +935,30 @@ export function computeThemeCssVariables(appearance: AppearanceConfig): Record<s
         ? '34px'
         : '26px';
 
+  const fontMeta = getSiteFontMeta(appearance.typography?.fontFamily);
+  const scale = appearance.typography?.readabilityScale ?? 'balanced';
+  const baseFontSize = scale === 'compact' ? '15px' : scale === 'comfortable' ? '16.5px' : '15.75px';
+  const bodyLineHeight =
+    scale === 'compact'
+      ? '1.68'
+      : scale === 'comfortable'
+        ? '1.88'
+        : fontMeta.lineHeight;
+  const persianNumerals = appearance.typography?.persianNumerals !== false;
+  const fontFeatures = persianNumerals
+    ? '"kern" on, "liga" on, "calt" on, "ss02" on'
+    : '"kern" on, "liga" on, "calt" on';
+  const tabularFeatures = persianNumerals
+    ? '"kern" on, "liga" on, "ss02" on, "ss03" on, "tnum" on'
+    : '"kern" on, "liga" on, "ss03" on, "tnum" on';
+
   return {
+    '--font-persian': fontMeta.cssFamilyStack,
+    '--font-base-size': baseFontSize,
+    '--font-body-line-height': bodyLineHeight,
+    '--font-heading-line-height': fontMeta.headingLineHeight,
+    '--font-feature-settings': fontFeatures,
+    '--font-tabular-features': tabularFeatures,
     '--surface-canvas': appearance.colors.canvasBg,
     '--theme-primary': appearance.colors.primaryColor,
     '--theme-accent': appearance.colors.accentColor,
@@ -876,4 +978,6 @@ export function applyThemeCssVariablesToDocument(appearance: AppearanceConfig): 
   for (const [key, val] of Object.entries(vars)) {
     root.style.setProperty(key, val);
   }
+  root.dataset.font = appearance.typography?.fontFamily ?? 'iransansx';
+  root.dataset.readability = appearance.typography?.readabilityScale ?? 'balanced';
 }

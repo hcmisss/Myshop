@@ -33,13 +33,17 @@ import { normalizeAppearance, sanitizeHexColor } from './src/utils/appearance';
 import { slugifyCategoryId } from './src/utils/adminHelpers';
 import {
   createOtpForPhone,
+  deleteUploadedFontAsset,
   ensureDbReady,
   getAdminSetupTokenFromEnv,
+  getCustomFontsCss,
   getDatabaseStatus,
   getDb,
   getEnvIntegrationFlags,
+  getFontFamiliesStatus,
   getNextOrderNumber,
   getServerAdminSecretFromEnv,
+  getStoredFontAsset,
   hashSecret,
   isProdDbWriteBlocked,
   isSafeMediaUrl,
@@ -47,6 +51,7 @@ import {
   recordSmsDispatch,
   sanitizeOrderForClient,
   sanitizeUser,
+  saveUploadedFontAsset,
   signSessionToken,
   startBackgroundDbInit,
   testPostgresConnection,
@@ -56,6 +61,7 @@ import {
   verifySessionToken,
   type SessionPayload,
 } from './server/store';
+import { validateFontUploadPayload } from './server/fonts';
 import { InMemoryRateLimiter } from './server/rateLimiter';
 
 dotenv.config();
@@ -1860,11 +1866,87 @@ async function startServer() {
     }
   );
 
+  // ---- Dynamic Custom WebFont Stylesheet & Binary Delivery (IRANSansX / Yekan Bakh) ----
+  router.get('/fonts/custom.css', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/css; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(getCustomFontsCss());
+  });
+
+  router.get('/fonts/file/:key', (req: Request, res: Response) => {
+    const key = String(req.params.key ?? '').trim();
+    const asset = getStoredFontAsset(key);
+    if (!asset) {
+      res.status(404).end();
+      return;
+    }
+    const buf = Buffer.from(asset.dataBase64, 'base64');
+    res.setHeader('Content-Type', asset.mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(buf);
+  });
+
+  router.get('/admin/fonts/status', requireAdmin, (_req: AuthedRequest, res: Response) => {
+    res.json({ families: getFontFamiliesStatus() });
+  });
+
+  router.post('/admin/fonts/upload', requireAdmin, async (req: AuthedRequest, res: Response) => {
+    const family = req.body?.family;
+    const rawFiles = Array.isArray(req.body?.files)
+      ? req.body.files
+      : [
+          {
+            fileName: req.body?.fileName,
+            dataBase64: req.body?.dataBase64,
+            weight: req.body?.weight,
+          },
+        ];
+
+    if (rawFiles.length === 0 || rawFiles.length > 18) {
+      res.status(400).json({ error: 'لطفاً بین ۱ تا ۱۸ فایل فونت معتبر انتخاب کنید.' });
+      return;
+    }
+
+    const savedNames: string[] = [];
+    for (const item of rawFiles) {
+      const check = validateFontUploadPayload({
+        family,
+        fileName: item?.fileName,
+        dataBase64: item?.dataBase64,
+        weight: item?.weight,
+      });
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      await saveUploadedFontAsset(check.asset);
+      savedNames.push(check.asset.fileName);
+    }
+
+    res.status(201).json({
+      ok: true,
+      uploadedCount: savedNames.length,
+      uploadedFiles: savedNames,
+      families: getFontFamiliesStatus(),
+    });
+  });
+
+  router.delete('/admin/fonts/:key', requireAdmin, async (req: AuthedRequest, res: Response) => {
+    const key = String(req.params.key ?? '').trim();
+    if (!key) {
+      res.status(400).json({ error: 'شناسه فایل فونت نامعتبر است.' });
+      return;
+    }
+    await deleteUploadedFontAsset(key);
+    res.json({ ok: true, families: getFontFamiliesStatus() });
+  });
+
   app.use('/api', router);
 
-  // Serve studio product & banner images with exact 30-day HTTP cache in both dev and production
+  // Serve studio product, banner & optional static font files with 30-day HTTP cache in dev and production
   const srcAssetsDir = path.resolve(process.cwd(), 'src/assets');
   const publicAssetsDir = path.resolve(process.cwd(), 'public/assets');
+  const publicFontsDir = path.resolve(process.cwd(), 'public/fonts');
   const thirtyDayCacheOpts = {
     setHeaders: (res: Response) => {
       res.setHeader('Cache-Control', 'public, max-age=2592000');
@@ -1875,6 +1957,9 @@ async function startServer() {
   }
   if (fs.existsSync(publicAssetsDir)) {
     app.use('/assets', express.static(publicAssetsDir, thirtyDayCacheOpts));
+  }
+  if (fs.existsSync(publicFontsDir)) {
+    app.use('/fonts', express.static(publicFontsDir, thirtyDayCacheOpts));
   }
 
   const isProd = process.env.NODE_ENV === 'production';

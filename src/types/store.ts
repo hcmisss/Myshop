@@ -333,6 +333,16 @@ export interface HeaderExtrasConfig {
   announcementBg: string;
 }
 
+export type SiteFontFamily = 'iransansx' | 'yekanbakh' | 'vazirmatn';
+
+export type FontReadabilityScale = 'compact' | 'balanced' | 'comfortable';
+
+export interface TypographyConfig {
+  fontFamily: SiteFontFamily;
+  readabilityScale: FontReadabilityScale;
+  persianNumerals: boolean;
+}
+
 export interface AppearanceConfig {
   sections: HomeSectionConfig[];
   heroSlides: HeroSlideItem[];
@@ -344,6 +354,7 @@ export interface AppearanceConfig {
   cardDisplay: CardDisplaySettings;
   effects: AppearanceEffectsConfig;
   headerExtras: HeaderExtrasConfig;
+  typography: TypographyConfig;
 }
 
 export interface StoreSettings {
