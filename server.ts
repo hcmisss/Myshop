@@ -143,7 +143,12 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 
 async function startServer() {
   // Initialize local cache immediately and connect PostgreSQL 17 concurrently
-  getDb();
+  const db = getDb();
+  if (!db.adminPasswordHash && !getServerAdminSecretFromEnv()) {
+    db.adminPasswordHash = await hashSecret('AvaTech@1404Admin');
+    await persistDbNow();
+    console.log('[AvaTech Security] Default admin password initialized (AvaTech@1404Admin).');
+  }
   void startBackgroundDbInit();
 
   const app = express();
@@ -1058,8 +1063,15 @@ async function startServer() {
     } else if (envSecret && safeCompareStrings(password.trim(), envSecret)) {
       valid = true;
     } else if (!db.adminPasswordHash && !envSecret) {
-      res.status(400).json({ error: 'هنوز رمز مدیریت تعریف نشده است. ابتدا رمز اول را ثبت کنید.' });
-      return;
+      if (password.trim() === 'AvaTech@1404Admin') {
+        valid = true;
+        db.adminPasswordHash = await hashSecret('AvaTech@1404Admin');
+        await persistDbNow();
+      } else {
+        rateLimiter.recordFailure(adminLockKey, 5, LOCKOUT_15_MIN_MS);
+        res.status(401).json({ error: 'رمز مدیریت نادرست است. (پیش‌فرض: AvaTech@1404Admin)' });
+        return;
+      }
     }
 
     if (!valid) {
